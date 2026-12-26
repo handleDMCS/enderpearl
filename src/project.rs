@@ -1,0 +1,190 @@
+//! The files of a project: listing, watching, and changing them when VS Code's helper is not there.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use notify::event::{EventKind, ModifyKind};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+/// Version control data, installed dependencies and tool caches: never what anybody looks for, and
+/// often most of the files under a project. The same list as in the Repository skin.
+const SKIPPED: [&str; 19] = [
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".tox", ".gradle", ".next", ".nuxt", ".turbo", ".cache", ".svelte-kit", ".zig-cache", ".parcel-cache",
+];
+/// Tools mark a folder that can be made again with this file, Cargo's target for example.
+const CACHE_MARK: &str = "CACHEDIR.TAG";
+const MAX_FILES: usize = 100_000;
+
+#[derive(Default)]
+pub struct Listing {
+    /// Paths from the project's folder, with "/" between the parts.
+    pub files: Vec<String>,
+    /// Folders that show nothing inside.
+    pub folders: Vec<String>,
+    pub truncated: bool,
+}
+
+impl Listing {
+    /// Changes with the listing, so that an unchanged one need not be sent again.
+    pub fn stamp(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        (&self.files, &self.folders).hash(&mut hasher);
+        format!("{:x}", hasher.finish())
+    }
+}
+
+pub fn globs(patterns: &[String]) -> GlobSet {
+    let mut set = GlobSetBuilder::new();
+    for glob in patterns.iter().filter_map(|p| GlobBuilder::new(p).literal_separator(true).build().ok()) {
+        set.add(glob);
+    }
+    set.build().unwrap_or_default()
+}
+
+pub fn list(root: &Path, hidden: &GlobSet) -> Result<Listing, String> {
+    fn visit(folder: &Path, prefix: &str, hidden: &GlobSet, out: &mut Listing) -> std::io::Result<bool> {
+        let mut folders = Vec::new();
+        let start = out.files.len();
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            // A name that is not Unicode could not be sent back. Links could lead in circles.
+            let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else { continue };
+            if name == CACHE_MARK && !prefix.is_empty() {
+                out.files.truncate(start);
+                return Ok(false);
+            }
+            let path = format!("{prefix}{name}");
+            if kind.is_symlink() || hidden.is_match(&path) {
+                continue;
+            }
+            if kind.is_dir() {
+                if !SKIPPED.contains(&name.as_str()) {
+                    folders.push((entry.path(), path));
+                }
+            } else if out.files.len() < MAX_FILES {
+                out.files.push(path);
+            } else {
+                out.truncated = true;
+            }
+        }
+        for (folder, path) in folders {
+            if out.truncated {
+                break;
+            }
+            let before = (out.files.len(), out.folders.len());
+            // One that cannot be read is shown empty.
+            let shown = visit(&folder, &format!("{path}/"), hidden, out).unwrap_or(true);
+            if shown && before == (out.files.len(), out.folders.len()) {
+                out.folders.push(path);
+            }
+        }
+        Ok(true)
+    }
+    let mut out = Listing::default();
+    visit(root, "", hidden, &mut out).map_err(|e| format!("{} cannot be read: {e}", root.display()))?;
+    Ok(out)
+}
+
+/// Calls `changed` after files or folders appear, go away or change their name: once per burst.
+/// Ends when the watcher is dropped.
+pub fn watch(root: &Path, changed: impl Fn() + Send + 'static) -> Option<RecommendedWatcher> {
+    let (tell, told) = channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        let moves = matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)));
+        let skipped = |path: &PathBuf| path.components().any(|c| SKIPPED.iter().any(|s| c.as_os_str() == *s));
+        if event.need_rescan() || (moves && !event.paths.iter().all(skipped)) {
+            let _ = tell.send(());
+        }
+    })
+    .ok()?;
+    watcher.watch(root, RecursiveMode::Recursive).ok()?;
+    std::thread::spawn(move || {
+        while told.recv().is_ok() {
+            // Until it is quiet, but a long build must not hold the news back.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) && told.recv_timeout(Duration::from_millis(150)).is_ok() {}
+            changed();
+        }
+    });
+    Some(watcher)
+}
+
+/// The full path of something in the project. Nothing leads out of it.
+pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(path);
+    let plain = !path.is_empty() && relative.components().all(|c| matches!(c, Component::Normal(_)));
+    if plain { Ok(root.join(path.replace('/', "\\"))) } else { Err(format!("\"{path}\" is not a path in this project.")) }
+}
+
+pub fn create(path: &Path, directory: bool) -> Result<(), String> {
+    let make = || {
+        if directory {
+            return std::fs::create_dir_all(path);
+        }
+        path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+        std::fs::File::create_new(path).map(drop)
+    };
+    make().map_err(|e| format!("{} could not be made: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("enderpearl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_listing_leaves_out_what_is_made_again() {
+        let dir = folder("list");
+        for path in ["src/main.rs", "README.md", "target/debug/x.exe", "target/CACHEDIR.TAG", "node_modules/a/b.js", "log/x.log", "deep/node_modules/y.js"] {
+            create(&dir.join(path), false).unwrap();
+        }
+        create(&dir.join("empty/inner"), true).unwrap();
+        let listing = list(&dir, &globs(&["**/*.log".into(), "[".into()])).unwrap();
+        let mut files = listing.files.clone();
+        files.sort();
+        assert_eq!(files, ["README.md", "src/main.rs"]);
+        let mut folders = listing.folders.clone();
+        folders.sort();
+        assert_eq!(folders, ["deep", "empty/inner", "log"]);
+        let stamp = listing.stamp();
+        create(&dir.join("src/new.rs"), false).unwrap();
+        assert_ne!(list(&dir, &globs(&[])).unwrap().stamp(), stamp);
+        assert!(create(&dir.join("src/new.rs"), false).is_err(), "never over an existing file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_leads_out_of_the_project() {
+        let root = Path::new(r"F:\p");
+        assert_eq!(inside(root, "a/b.rs").unwrap(), Path::new(r"F:\p\a\b.rs"));
+        for bad in ["", "../x", "a/../../x", "/x", r"C:\x", "C:x", r"\\s\x"] {
+            assert!(inside(root, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_watcher_tells_of_new_files_only() {
+        let dir = folder("watch");
+        create(&dir.join("old.txt"), false).unwrap();
+        create(&dir.join("node_modules"), true).unwrap();
+        let (tell, told) = channel();
+        let watcher = watch(&dir, move || tell.send(()).unwrap()).unwrap();
+        std::fs::write(dir.join("old.txt"), "changed").unwrap();
+        create(&dir.join("node_modules/x"), false).unwrap();
+        assert!(told.recv_timeout(Duration::from_millis(700)).is_err());
+        create(&dir.join("new.txt"), false).unwrap();
+        told.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(watcher);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

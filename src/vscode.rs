@@ -1,0 +1,401 @@
+//! What VS Code keeps on disk, and how to start it. Everything here works without the helper.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+
+use crate::win::{plain, same_path};
+
+const EDITORS: &str = "memento/workbench.parts.editor";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub struct VsCode {
+    pub exe: PathBuf,
+    user_data: PathBuf,
+    /// Options that every start needs: for a test, a user data folder of its own.
+    options: Vec<String>,
+}
+
+/// A tab as VS Code has it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Tab {
+    pub id: String,
+    pub label: String,
+    pub file: Option<PathBuf>,
+    pub active: bool,
+    pub dirty: bool,
+}
+
+impl VsCode {
+    pub fn find() -> Option<VsCode> {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let installed = [
+            var("LOCALAPPDATA").map(|p| p.join(r"Programs\Microsoft VS Code\Code.exe")),
+            var("ProgramFiles").map(|p| p.join(r"Microsoft VS Code\Code.exe")),
+        ];
+        let on_path = std::env::var_os("PATH").unwrap_or_default();
+        // The folder on the PATH holds code.cmd; the program is one level up.
+        let on_path = std::env::split_paths(&on_path).filter(|p| p.join("code.cmd").is_file());
+        let exe = installed.into_iter().flatten().chain(on_path.map(|p| p.join(r"..\Code.exe"))).find(|p| p.is_file())?;
+        let exe = std::path::absolute(exe).ok()?;
+
+        let own = var("ENDERPEARL_USER_DATA_DIR");
+        let mut options = Vec::new();
+        if let Some(dir) = &own {
+            options.push(format!("--user-data-dir={}", dir.display()));
+        }
+        if let Some(dir) = var("ENDERPEARL_EXTENSIONS_DIR") {
+            options.push(format!("--extensions-dir={}", dir.display()));
+        }
+        let user_data = own.or_else(|| var("APPDATA").map(|p| p.join("Code")))?;
+        Some(VsCode { exe, user_data, options })
+    }
+
+    pub fn is_running(&self) -> bool {
+        // Its main process keeps its number in this file, one per profile, until it ends.
+        let process = std::fs::read_to_string(self.user_data.join("code.lock")).ok().and_then(|id| id.trim().parse().ok());
+        process.and_then(crate::win::program).is_some_and(|program| crate::win::same_path(&program, &self.exe))
+    }
+
+    /// The ripgrep that VS Code's own search runs. Newer versions keep their files in a folder
+    /// named after the build.
+    pub fn ripgrep(&self) -> Option<PathBuf> {
+        let base = self.exe.parent()?;
+        let builds = std::fs::read_dir(base).ok()?.flatten().map(|e| e.path());
+        let places = ["node_modules", "node_modules.asar.unpacked"];
+        std::iter::once(base.to_path_buf())
+            .chain(builds)
+            .flat_map(|dir| places.map(|p| dir.join(r"resources\app").join(p).join(r"@vscode\ripgrep\bin\rg.exe")))
+            .find(|p| p.is_file())
+    }
+
+    /// Hands arguments to VS Code: the running one takes them, or a new one starts.
+    pub fn launch(&self, args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<(), String> {
+        let mut command = Command::new(&self.exe);
+        clean(&mut command).args(&self.options).args(args);
+        command.spawn().map(drop).map_err(|e| format!("VS Code did not start: {e}"))
+    }
+
+    /// Installs a packed extension with VS Code's command line, and waits for it.
+    pub fn install(&self, vsix: &Path) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        let cli = self.exe.with_file_name(r"bin\code.cmd");
+        let mut command = Command::new(cli);
+        clean(&mut command).args(&self.options).arg("--install-extension").arg(vsix).arg("--force");
+        command.stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
+        let output = command.output().map_err(|e| e.to_string())?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        Err(error.trim().lines().next().unwrap_or("VS Code's command line gave no reason.").to_owned())
+    }
+
+    // ------------------------------------------------------------- caches
+
+    /// The projects of VS Code's own "Open Recent" that are still there, the last one first.
+    pub fn recent(&self, limit: usize) -> Vec<PathBuf> {
+        let list = self.global("history.recentlyOpenedPathsList").unwrap_or_default();
+        let entries = list["entries"].as_array().cloned().unwrap_or_default();
+        let folders = entries.iter().filter_map(|e| from_uri(e["folderUri"].as_str()?)).filter(|p| p.is_dir());
+        folders.take(limit).collect()
+    }
+
+    /// Takes a project off that list. Only while VS Code is closed: it would write its own list over it.
+    pub fn forget(&self, project: &Path) -> Result<(), String> {
+        let key = "history.recentlyOpenedPathsList";
+        let mut list = self.global(key).unwrap_or_default();
+        if let Some(entries) = list["entries"].as_array_mut() {
+            entries.retain(|e| {
+                e["folderUri"].as_str().and_then(from_uri).is_none_or(|folder| !same_path(&folder, project))
+            });
+        }
+        let write = || {
+            let db = open(&self.global_db(), true)?;
+            db.execute("UPDATE ItemTable SET value = ?1 WHERE key = ?2", (list.to_string(), key))
+        };
+        write().map(drop).map_err(|e| format!("VS Code's list of recent projects could not be changed: {e}"))
+    }
+
+    /// The folder of the window used last.
+    pub fn last_folder(&self) -> Option<PathBuf> {
+        from_uri(self.storage()["windowsState"]["lastActiveWindow"]["folder"].as_str()?)
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.storage()["theme"].as_str().is_none_or(|theme| !matches!(theme, "vs" | "hc-light"))
+    }
+
+    /// The tabs a project had when its window last lost the focus, was closed or saved itself.
+    pub fn tabs(&self, project: &Path) -> Vec<Tab> {
+        let newest = self.workspaces(project).into_iter().max_by_key(|db| std::fs::metadata(db).and_then(|m| m.modified()).ok());
+        newest.and_then(|db| read(&db, EDITORS)).map(|state| tabs_of(&state)).unwrap_or_default()
+    }
+
+    /// Makes a project open without tabs. Not for one that a window shows: that window would write
+    /// its tabs back. Unsaved files are kept elsewhere, and VS Code opens those all the same.
+    pub fn clear_tabs(&self, project: &Path) -> Result<(), String> {
+        for path in self.workspaces(project) {
+            open(&path, true)
+                .and_then(|db| db.execute("DELETE FROM ItemTable WHERE key = ?1", [EDITORS]))
+                .map_err(|e| format!("The old tabs could not be closed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// files.exclude and search.exclude: VS Code's defaults, the user's and the project's.
+    pub fn excludes(&self, project: Option<&Path>, search: bool) -> Vec<String> {
+        let mut globs: Vec<(String, bool)> =
+            ["**/.git", "**/.svn", "**/.hg", "**/.DS_Store", "**/Thumbs.db"].map(|g| (g.to_owned(), true)).into();
+        if search {
+            globs.extend(["**/node_modules", "**/bower_components", "**/*.code-search"].map(|g| (g.to_owned(), true)));
+        }
+        let user = self.user_data.join(r"User\settings.json");
+        for file in [Some(user), project.map(|p| p.join(r".vscode\settings.json"))].into_iter().flatten() {
+            let settings = std::fs::read_to_string(file).ok().and_then(|text| parse_jsonc(&text)).unwrap_or_default();
+            for key in ["files.exclude", "search.exclude"].iter().take(if search { 2 } else { 1 }) {
+                for (glob, on) in settings[key].as_object().into_iter().flatten() {
+                    globs.retain(|(known, _)| known != glob);
+                    globs.push((glob.clone(), on == true));
+                }
+            }
+        }
+        globs.into_iter().filter(|(_, on)| *on).map(|(glob, _)| glob).collect()
+    }
+
+    fn global_db(&self) -> PathBuf {
+        self.user_data.join(r"User\globalStorage\state.vscdb")
+    }
+
+    fn global(&self, key: &str) -> Option<Value> {
+        read(&self.global_db(), key)
+    }
+
+    fn storage(&self) -> Value {
+        let text = std::fs::read_to_string(self.user_data.join(r"User\globalStorage\storage.json")).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// The state files of a project. A folder that was made again has several.
+    fn workspaces(&self, project: &Path) -> Vec<PathBuf> {
+        let wanted = plain(project);
+        let all = std::fs::read_dir(self.user_data.join(r"User\workspaceStorage"));
+        let dirs = all.into_iter().flatten().flatten().map(|e| e.path());
+        dirs.filter(|dir| {
+            let text = std::fs::read_to_string(dir.join("workspace.json")).unwrap_or_default();
+            let about: Value = serde_json::from_str(&text).unwrap_or_default();
+            about["folder"].as_str().and_then(from_uri).is_some_and(|folder| plain(&folder) == wanted)
+        })
+        .map(|dir| dir.join("state.vscdb"))
+        .filter(|db| db.is_file())
+        .collect()
+    }
+}
+
+/// With the environment of a new terminal, not that of this program. Its own can hold what a
+/// terminal of VS Code sets, which makes Code.exe run as Node, or the marks of a running agent,
+/// which the agents in the new window would take for theirs.
+fn clean(command: &mut Command) -> &mut Command {
+    let vars = crate::win::user_env().unwrap_or_else(|| std::env::vars_os().collect());
+    let foreign = |name: &std::ffi::OsString| {
+        let name = name.to_string_lossy().to_uppercase();
+        name.starts_with("VSCODE_") || name.starts_with("ELECTRON_")
+    };
+    command.env_clear().envs(vars.into_iter().filter(|(name, _)| !foreign(name)));
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+}
+
+fn open(path: &Path, write: bool) -> rusqlite::Result<Connection> {
+    let mode = if write { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+    let db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    db.busy_timeout(Duration::from_millis(if write { 2000 } else { 250 }))?;
+    Ok(db)
+}
+
+fn read(path: &Path, key: &str) -> Option<Value> {
+    let get = || {
+        let db = open(path, false)?;
+        // VS Code writes text, but the column takes anything.
+        db.query_row("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1", [key], |row| row.get::<_, String>(0)).optional()
+    };
+    serde_json::from_str(&get().ok()??).ok()
+}
+
+/// The editors in the saved layout: a grid of groups, each with its own list.
+fn tabs_of(state: &Value) -> Vec<Tab> {
+    fn walk(node: &Value, active: &Value, tabs: &mut Vec<Tab>) {
+        if let Some(children) = node["data"].as_array() {
+            return children.iter().for_each(|child| walk(child, active, tabs));
+        }
+        let group = &node["data"];
+        for (at, editor) in group["editors"].as_array().into_iter().flatten().enumerate() {
+            let about: Value = editor["value"].as_str().and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
+            let resource = ["resourceJSON", "editorResource", "resource"].iter().map(|k| &about[k]).find(|r| r["path"].is_string());
+            let file = resource
+                .filter(|r| r["scheme"].is_null() || r["scheme"] == "file")
+                .and_then(|r| from_uri_path(r["path"].as_str()?));
+            let name = file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
+            let title = about["title"].as_str().map(str::to_owned);
+            let kind = editor["id"].as_str().unwrap_or("tab");
+            let label = name.or(title).unwrap_or_else(|| kind.rsplit('.').next().unwrap_or(kind).to_owned());
+            let id = file.as_ref().map_or_else(|| format!("{kind}:{label}"), |f| f.display().to_string());
+            let on_top = group["mru"][0].as_u64() == Some(at as u64);
+            tabs.push(Tab { id, label, file, active: on_top && group["id"] == *active, dirty: false });
+        }
+    }
+    let part = &state["editorpart.state"];
+    let mut tabs = Vec::new();
+    walk(&part["serializedGrid"]["root"], &part["activeGroup"], &mut tabs);
+    tabs
+}
+
+/// The path in a file: URI, as VS Code writes them: file:///f%3A/some%20folder.
+pub fn from_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    let mut left = rest.as_bytes();
+    while let [first, tail @ ..] = left {
+        let hex = tail.get(..2).filter(|_| *first == b'%').and_then(|h| std::str::from_utf8(h).ok());
+        if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            bytes.push(byte);
+            left = &tail[2..];
+        } else {
+            bytes.push(*first);
+            left = tail;
+        }
+    }
+    from_uri_path(&String::from_utf8(bytes).ok()?)
+}
+
+/// "/f:/folder" is F:\folder. Without a drive it is a share: "server/share".
+fn from_uri_path(path: &str) -> Option<PathBuf> {
+    let local = path.strip_prefix('/').filter(|p| p.as_bytes().get(1) == Some(&b':'));
+    let text = match local {
+        Some(local) => local[..1].to_uppercase() + &local[1..],
+        None if path.len() > 1 => format!(r"\\{}", path.trim_start_matches('/')),
+        None => return None,
+    };
+    // A bare drive needs its slash: "F:" alone means the current folder there.
+    Some(PathBuf::from(if text.ends_with(':') { text + "/" } else { text }.replace('/', r"\")))
+}
+
+/// VS Code's settings.json: JSON with comments and commas after the last entry.
+fn parse_jsonc(text: &str) -> Option<Value> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => while chars.next_if(|c| *c != '\n').is_some() {},
+            ('/', Some('*')) => {
+                let mut last = ' ';
+                chars.next();
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            ('}' | ']', _) => {
+                out.truncate(out.trim_end().len());
+                if out.ends_with(',') {
+                    out.pop();
+                }
+                out.push(c);
+            }
+            _ => {
+                in_string = c == '"';
+                out.push(c);
+            }
+        }
+    }
+    serde_json::from_str(&out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn uris_become_paths() {
+        for (uri, path) in [
+            ("file:///f%3A/google_demo", r"F:\google_demo"),
+            ("file:///c%3A/T%C3%A0i%20li%E1%BB%87u/100%25", r"C:\Tài liệu\100%"),
+            ("file:///f%3A/", r"F:\"),
+            ("file://server/share/x", r"\\server\share\x"),
+        ] {
+            assert_eq!(from_uri(uri).unwrap(), Path::new(path), "{uri}");
+        }
+        assert_eq!(from_uri("vscode-remote://wsl/home"), None);
+    }
+
+    #[test]
+    fn settings_with_comments_are_read() {
+        let text = "// first\n{ \"a\": \"http://x\", /* b */ \"files.exclude\": { \"**/x\": true, }, // end\n \"q\": \"\\\"//\", }";
+        assert_eq!(parse_jsonc(text).unwrap(), json!({ "a": "http://x", "files.exclude": { "**/x": true }, "q": "\"//" }));
+    }
+
+    #[test]
+    fn tabs_are_found_in_every_group() {
+        let editor = |id: &str, value: Value| json!({ "id": id, "value": value.to_string() });
+        let text = editor("workbench.editors.files.fileEditorInput", json!({ "resourceJSON": { "path": "/F:/a/b.rs", "scheme": "file" } }));
+        let picture = editor("workbench.editors.webviewEditor", json!({ "title": "x.png", "editorResource": { "path": "/f:/a/x.png", "scheme": "file" } }));
+        let welcome = editor("workbench.editors.gettingStartedInput", json!({}));
+        let leaf = |id: u32, editors: Vec<Value>, top: u32| json!({ "type": "leaf", "data": { "id": id, "editors": editors, "mru": [top] } });
+        let root = json!({ "type": "branch", "data": [
+            leaf(0, vec![text, picture], 1), { "type": "branch", "data": [leaf(1, vec![welcome], 0)] },
+        ] });
+        let tabs = tabs_of(&json!({ "editorpart.state": { "serializedGrid": { "root": root }, "activeGroup": 0 } }));
+        let short: Vec<_> = tabs.iter().map(|t| (t.label.as_str(), t.file.is_some(), t.active)).collect();
+        assert_eq!(short, [("b.rs", true, false), ("x.png", true, true), ("gettingStartedInput", false, false)]);
+        assert_eq!(tabs[0].file.as_deref(), Some(Path::new(r"F:\a\b.rs")));
+    }
+
+    /// On a user data folder of its own: recent projects, tabs of a project, and taking both away.
+    #[test]
+    fn the_caches_are_read_and_changed() {
+        let dir = std::env::temp_dir().join(format!("enderpearl-code-{}", std::process::id()));
+        let project = dir.join("my project");
+        let storage = dir.join(r"User\workspaceStorage\abc");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::create_dir_all(dir.join(r"User\globalStorage")).unwrap();
+        let uri = format!("file:///{}", project.display().to_string().replace('\\', "/").replace(' ', "%20").replacen(':', "%3A", 1));
+        std::fs::write(storage.join("workspace.json"), json!({ "folder": uri }).to_string()).unwrap();
+        let fill = |path: &Path, key: &str, value: Value| {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)").unwrap();
+            db.execute("INSERT INTO ItemTable VALUES (?1, ?2)", (key, value.to_string().into_bytes())).unwrap();
+        };
+        let code = VsCode { exe: PathBuf::new(), user_data: dir.clone(), options: vec![] };
+        let entries = json!([{ "folderUri": "file:///f%3A/not/there" }, { "fileUri": "file:///f%3A/x.txt" }, { "folderUri": uri }]);
+        fill(&code.global_db(), "history.recentlyOpenedPathsList", json!({ "entries": entries }));
+        let editor = json!({ "id": "x", "value": json!({ "resourceJSON": { "path": "/F:/a/b.rs" } }).to_string() });
+        let root = json!({ "type": "leaf", "data": { "id": 0, "editors": [editor], "mru": [0] } });
+        fill(&storage.join("state.vscdb"), EDITORS, json!({ "editorpart.state": { "serializedGrid": { "root": root }, "activeGroup": 0 } }));
+
+        assert_eq!(code.recent(9).len(), 1);
+        assert!(same_path(&code.recent(9)[0], &project));
+        assert_eq!(code.tabs(&project).len(), 1);
+        code.clear_tabs(&project).unwrap();
+        assert_eq!(code.tabs(&project).len(), 0);
+        code.forget(&project).unwrap();
+        assert_eq!(code.recent(9).len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
