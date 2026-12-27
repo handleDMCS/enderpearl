@@ -10,11 +10,12 @@
 //     extra  - optional: an element at the end of the card
 //
 //   switcher.render({ text, title, entries, none, note })
-//     entries: [{ key, label, name, does, detail?, marks?, detailMarks?, title?, symbol, current?, add?, open(), remove?(), removeLabel? }]
+//     entries: [{ key, label, name, does, detail?, marks?, detailMarks?, title?, symbol, current?, add?, offer?, open(), remove?(), removeLabel? }]
 //       does  - what Enter does with it, for the list of keys
 //       label - accessible name; name - visible text; detail - small text after it;
 //       marks - what the search has found in each: [[start, end]]
-//       add   - set apart from the others by a line (the "another one" entry)
+//       add   - at the end, set apart from the others by a line (the "another one" entries)
+//       offer - of those, the one to light when a search has found nothing
 //     none - what to say when a search has found nothing
 //     note - a line under the entries
 //   switcher.open(tabbed) - from the keyboard: unfold, ready to type. tabbed: Tab did it, so Tab goes back too,
@@ -60,8 +61,8 @@
     .recents mark { color: var(--warning); font-weight: 600; background: none; }
     .none { padding: 7px 8px; color: var(--muted); }
     .note { display: flex; align-items: center; gap: 8px; padding: 5px 8px; font-size: 11.5px; color: var(--muted); }
-    .recent + .add { position: relative; margin-top: 4px; }
-    .recent + .add::before { content: ''; position: absolute; top: -3px; left: 6px; right: 6px; border-top: 1px solid var(--line); }
+    .recent:not(.add) + .add { position: relative; margin-top: 4px; }
+    .recent:not(.add) + .add::before { content: ''; position: absolute; top: -3px; left: 6px; right: 6px; border-top: 1px solid var(--line); }
     .recent-open { flex: 1; justify-content: start; padding: 5px 6px; gap: 7px; text-align: left; }
     .recent-open:enabled:hover { background: none; }
     .recent-open svg { width: 14px; height: 14px; color: var(--muted); }
@@ -182,7 +183,10 @@
     // Enter on the current project would change nothing, so the one after it is lit first.
     function best() {
       const other = entries.findIndex(entry => !entry.current && !entry.add);
-      return other >= 0 ? other : entries.findIndex(entry => (field.value.trim() ? entry.current : entry.add));
+      if (other >= 0) return other;
+      if (!field.value.trim()) return entries.findLastIndex(entry => entry.add);
+      const current = entries.findIndex(entry => entry.current);
+      return current >= 0 ? current : entries.findIndex(entry => entry.offer);
     }
 
     field.oninput = () => {

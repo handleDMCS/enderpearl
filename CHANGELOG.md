@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- New projects: type a name in the project picker, or take "New project…". One card asks for the folder, `git init`, a README, the agents and the window, and then makes and opens it. Not in WSL for now
 - Fixed stale tabs after a VS Code helper reconnect and stale open-window status in the project picker
 - The switch card follows terminal and unsaved tab changes and waits for the latest settings before switching
 - A save in the project refreshes the preview and search in files. An older search can no longer cancel a newer one

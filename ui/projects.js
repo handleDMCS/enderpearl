@@ -1,11 +1,12 @@
 // The project card on top: the current project, and the recent ones to switch to. Typing in
 // it searches all projects that VS Code remembers, and the repositories of the ticked gits.
 //
-//   const projects = ui.mount('projects', host, { call, notify, look, scan, configure, switchTo, rest })
+//   const projects = ui.mount('projects', host, { call, notify, look, scan, configure, switchTo, make, rest })
 //     look(target, mouse) - what the user is on, for the preview (preview.js)
 //     scan()            - ask for all projects, and look for new ones: update() of the list follows
 //     configure()       - the button beside it: which gits are searched
 //     switchTo(project) - the user picked another project
+//     make({ folder, name }) - the user wants a new one, there and with this name so far
 //     rest()            - the element that takes the cursor afterwards
 //   projects.open(tabbed)  - from the keyboard. tabbed: with Tab, and another Tab goes back (switcher.js)
 //   projects.update(state)
@@ -36,7 +37,7 @@
     closed: ['VS Code is closed', 'The open tabs are those it will open with.'],
   };
 
-  define('projects', { css, setup(host, { call, notify, look, scan, configure, switchTo, rest }) {
+  define('projects', { css, setup(host, { call, notify, look, scan, configure, switchTo, make, rest }) {
     let state = { project: null, recents: [] };
     let every = null; // all projects, read when the user starts to search them
     const forgotten = new Set();
@@ -51,7 +52,7 @@
     host.append(gear);
     const switcher = mount('switcher', picker, {
       label: 'Search projects', find: () => render(), rest, extra: status,
-      look: (entry, mouse) => look(entry?.key ? { folder: entry.key, name: entry.name } : null, mouse),
+      look: (entry, mouse) => look(entry?.key && !entry.add ? { folder: entry.key, name: entry.name } : null, mouse),
     });
 
     async function run(name, args) {
@@ -80,6 +81,19 @@
       };
     }
 
+    // For one that is not there yet. What was typed becomes its name, unless a project has that place.
+    function newcomer(query) {
+      // In WSL none can be made for now, so then it goes beside the last project that is not there.
+      const beside = model.parent([state.project, ...state.recents].find(project => project && !model.inWsl(project.path))?.path || '');
+      const at = model.proposed(query, beside), path = at && at.folder.replace(/\\+$/, '') + '\\' + at.name;
+      const named = at && ![...state.recents, ...(every || [])].some(project => pathKey(project.path) === pathKey(path));
+      return {
+        key: 'new', label: named ? 'Make a new project ' + at.name : 'Make a new project', name: named ? 'New project ' + at.name : 'New project…',
+        does: 'new project', symbol: 'plus', add: true, offer: !!named, ...(named && at.folder && { detail: path }),
+        open: () => make(named ? at : { folder: beside, name: '' }),
+      };
+    }
+
     // The recent ones, or what a search finds among all of them.
     function render() {
       const { query } = switcher;
@@ -94,7 +108,7 @@
         title: state.project?.path || 'Open a project',
         none: 'No matching projects.' + (gits.some(git => git.on) ? '' : ' With the gear, git finds others on this computer.'),
         note: query.trim() && gits.some(git => git.busy) ? 'Looking for repositories…' : '',
-        entries: [...found.map(entry), {
+        entries: [...found.map(entry), newcomer(query), {
           key: '', label: 'Open another folder', name: 'Open folder…', does: 'browse folder', symbol: 'folderPlus', add: true,
           async open() {
             const picked = await run('pick');

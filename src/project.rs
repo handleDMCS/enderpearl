@@ -155,6 +155,44 @@ pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
     if plain { Ok(root.join(path.replace('/', "\\"))) } else { Err(format!("\"{path}\" is not a path in this project.")) }
 }
 
+/// Where a new project of this name goes: a folder that is not there yet, in one that is.
+pub fn room(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let device = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let port = device.strip_prefix("COM").or(device.strip_prefix("LPT")).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+    let taken = port || ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()); // Windows has devices of these names
+    let bad = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
+    if name.is_empty() || name.contains(bad) || name.ends_with(['.', ' ']) || taken {
+        return Err(format!("\"{name}\" cannot be the name of a folder."));
+    }
+    if !folder.is_absolute() {
+        return Err(r"The folder needs its full path, such as C:\projects.".into());
+    }
+    let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned());
+    if !folder.is_dir() {
+        return Err(format!("{} is not there.", folder.display()));
+    }
+    let path = folder.join(name);
+    if path.exists() { Err(format!("{} is there already.", path.display())) } else { Ok(path) }
+}
+
+/// Makes the folder of a new project and what it begins with. When a step fails, what was made goes
+/// again, so that the user can try once more under the same name.
+pub fn begin(path: &Path, readme: bool, git: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{} could not be made: {e}", path.display());
+    std::fs::create_dir(path).map_err(failed)?;
+    let file = path.join("README.md");
+    let title = format!("# {}\n", path.file_name().unwrap_or_default().to_string_lossy());
+    let written = if readme { std::fs::write(&file, title).map_err(failed) } else { Ok(()) };
+    let made = written.and_then(|()| git());
+    if made.is_err() {
+        if readme {
+            let _ = std::fs::remove_file(file);
+        }
+        let _ = std::fs::remove_dir(path); // not when anything else is in it
+    }
+    made
+}
+
 pub fn create(path: &Path, directory: bool) -> Result<(), String> {
     let make = || {
         if directory {
@@ -205,6 +243,30 @@ mod tests {
         for bad in ["", "../x", "a/../../x", "/x", r"C:\x", "C:x", r"\\s\x"] {
             assert!(inside(root, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_new_project_goes_where_there_is_room() {
+        let dir = folder("room");
+        assert_eq!(room(&dir, "Dự án 2.0").unwrap(), dir.join("Dự án 2.0"));
+        assert_eq!(room(&dir.join(r"x\.."), "console").unwrap(), dir.join("console"), "the path is a plain one");
+        for bad in ["", ".", "..", "a/b", r"a\b", "a:b", "what?", "end.", "end ", "nul", "Com1.txt", "a\tb"] {
+            assert!(room(&dir, bad).unwrap_err().contains("cannot be the name"), "{bad}");
+        }
+        assert!(room(Path::new("projects"), "a").unwrap_err().contains("full path"));
+        assert!(room(&dir.join("gone"), "a").unwrap_err().ends_with("gone is not there."));
+        begin(&dir.join("a"), true, || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(r"a\README.md")).unwrap(), "# a\n");
+        assert!(room(&dir, "A").unwrap_err().ends_with("is there already."));
+        assert!(begin(&dir.join("a"), true, || Ok(())).is_err(), "never over an existing folder");
+        assert!(dir.join(r"a\README.md").exists());
+        // Nothing stays behind of one that failed, but what somebody else has put there does.
+        assert_eq!(begin(&dir.join("b"), true, || Err("no git".into())).unwrap_err(), "no git");
+        assert!(room(&dir, "b").is_ok());
+        let other = dir.join(r"c\other.txt");
+        assert!(begin(&dir.join("c"), true, || std::fs::write(&other, "").map_err(|e| e.to_string()).and(Err("no git".into()))).is_err());
+        assert!(other.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

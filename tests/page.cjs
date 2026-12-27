@@ -20,7 +20,7 @@ const STATE = {
   recents: [project('F:\\beacon', { open: true }), project('F:\\google_demo', { open: true }), project('F:\\excalidraw'), project('F:\\SpecAdapt'),
     project('C:\\Users\\me\\Documents\\writing'), project('F:\\notebook'), project('F:\\wizard_cli')],
   settings: { hotkey: 'Alt+E', agents: ['claude', 'codex', 'agy'].map(name => ({ name, command: name, on: name === 'claude' })),
-    git: [{ name: 'Windows', command: 'git', on: false }, { name: 'WSL', command: 'wsl git', on: false }], clearTabs: true, newWindow: false },
+    git: [{ name: 'Windows', command: 'git', on: false }, { name: 'WSL', command: 'wsl git', on: false }], clearTabs: true, newWindow: false, gitInit: true, readme: false },
 };
 const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#87a9ff"/></svg>';
 const README = `<!-- a note -->
@@ -64,6 +64,13 @@ module.exports = async function page({ width = 1440, height = 824, state = {}, f
     window.answers = {
       projects: () => ({ list: projects, git: gits() }),
       fresh: () => false,
+      // Where a new project can go: F:\\mono is a repository, and what VS Code knows is there already.
+      room: ({ folder, name }) => {
+        const path = folder.replace(/\\+$/, '') + '\\' + name;
+        if (projects.some(project => project.path.toLowerCase() === path.toLowerCase())) return { problem: path + ' is there already.' };
+        return { path, git: folder.startsWith('F:\\mono') ? 'inside' : 'free' };
+      },
+      make: ({ folder, name }) => ({ path: folder.replace(/\\+$/, '') + '\\' + name, name }),
       about: ({ path }) => ({ readme: path === 'F:\\beacon' ? readme : null }),
       commits: ({ path }) => (path.includes('excalidraw') ? [
         { id: '1f2e3d4', who: 'Kim', when: '2 days ago', what: 'Draw the arrows first' }, { id: '5a6b7c8', who: 'Lee', when: '3 weeks ago', what: 'First version' },

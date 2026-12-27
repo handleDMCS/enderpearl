@@ -38,6 +38,17 @@ test('what can be created', () => {
   }
 });
 
+test('a new project is named by the search, beside the others or by its full path', () => {
+  const { inWsl, parent, proposed } = model;
+  assert.deepEqual(['F:\\a', 'F:\\a\\b\\', 'F:\\', '\\\\server\\share\\home\\me', '\\\\server\\share\\x', ''].map(parent),
+    ['F:\\', 'F:\\a', 'F:\\', '\\\\server\\share\\home', '\\\\server\\share', '']);
+  assert.deepEqual(['\\\\wsl.localhost\\Ubuntu\\x', '\\\\WSL$\\Debian\\x', '\\\\server\\share', 'F:\\wsl'].map(inWsl), [true, true, false, false]);
+  assert.deepEqual(proposed(' my app ', 'F:\\'), { folder: 'F:\\', name: 'my app' });
+  assert.deepEqual(proposed('d:/work/new/app/', 'F:\\'), { folder: 'd:\\work\\new', name: 'app' });
+  assert.deepEqual(proposed('D:\\app', 'F:\\'), { folder: 'D:\\', name: 'app' });
+  for (const bad of ['', '  ', 'a/b', 'D:', 'D:\\', 'a*', 'end.', '..', 'x:y']) assert.equal(proposed(bad, 'F:\\'), null, bad);
+});
+
 test('deleting: a whole folder goes as one, but not once a file is taken out of it', () => {
   const selection = new model.Selection();
   selection.add(['src/', 'src/lib/', 'src/app.js', 'src/lib/util.js']);

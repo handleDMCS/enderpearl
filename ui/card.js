@@ -8,10 +8,12 @@
 //   await card.open(label, first)    -> true: Enter or finish(true), false: Esc, or a click beside it
 //     first - the element that takes the cursor
 //   card.finish(answer)
-// ↑ ↓ go through the ticks and the buttons. Of those, one with the class "cancel" is left out,
+//   card.option(text, detail, on, change) -> a row with a tick, and a small line under its name
+//   card.tell()                      - something changed what the keys do
+// Enter in a field or on a tick is the main button. ↑ ↓ go through the fields, the ticks and the buttons. Of those, one with the class "cancel" is left out,
 // and the main one has the class "go".
 (() => {
-  const { el, define, mount, onEscape, escapes } = globalThis.Pearl.ui;
+  const { el, checkbox, define, mount, onEscape, escapes } = globalThis.Pearl.ui;
 
   const css = `
   @scope (.ui-card) {
@@ -61,17 +63,18 @@
       done(answer);
       return true;
     }
+    const main = () => node.querySelector('.go');
     onEscape(host, () => (settle ? 'close' : ''), () => finish(false));
     host.onpointerdown = e => { if (e.target === host) finish(false); };
 
     node.onkeydown = e => {
       if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.target.matches('textarea')) return;
-      const stops = [...node.querySelectorAll('input[type=checkbox], .add, .options button:not(.cancel)')].filter(stop => !stop.disabled);
+      const stops = [...node.querySelectorAll('input, .add, .options button:not(.cancel)')].filter(stop => !stop.disabled && !stop.closest('[hidden]'));
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         const at = stops.indexOf(document.activeElement);
         stops[(at + (e.key === 'ArrowDown' ? 1 : -1) + stops.length) % stops.length].focus();
-      } else if (e.key === 'Enter' && (e.repeat || e.target.matches('input[type=checkbox]'))) {
-        if (!e.repeat) finish(true); // a key still held down from the menu answers nothing
+      } else if (e.key === 'Enter' && (e.repeat || e.target.matches('input'))) {
+        if (!e.repeat && !main().disabled) finish(true); // a key still held down from the menu answers nothing
       } else return;
       e.preventDefault();
       e.stopPropagation();
@@ -83,7 +86,7 @@
       const tick = at.matches('input[type=checkbox]');
       list.show([
         tick && ['Space', at.checked ? 'uncheck' : 'check'],
-        tick && ['Enter', node.querySelector('.go').textContent],
+        at.matches('input') && !main().disabled && ['Enter', main().textContent],
         at.matches('.options button, .add') && ['Enter', at.textContent],
         ...(keys?.() || []),
         !at.matches('textarea') && ['↑ ↓', 'navigate'],
@@ -92,8 +95,16 @@
     }
     for (const type of ['focusin', 'change']) node.addEventListener(type, tell);
 
+    function option(text, detail, on, change) {
+      const row = el('label', 'row tall');
+      const words = el('span', '', text);
+      words.append(el('small', '', detail));
+      row.append(checkbox(on, change), words);
+      return row;
+    }
+
     return {
-      node, finish,
+      node, finish, option, tell,
       open(label, first) {
         finish(false);
         node.setAttribute('aria-label', label);

@@ -16,7 +16,7 @@ Install or update: `install.cmd`. To start it with Windows, tick "Start when I s
 | ↓ in the empty search | To the open tabs. ↑ on the first one goes back |
 | ↑ in the search | From the first row up to the recent projects, with the cursor on the previous one: Alt+E, ↑, Enter goes back to it |
 | Tab in the empty search | To the recent projects too. Another Tab goes back, unless you did something there in between |
-| type in the projects | Find any project that VS Code remembers by a part of its name or path, and with the gear beside it every repository on this computer. ↑ ↓ Enter take one, Shift+Del takes it off VS Code's list |
+| type in the projects | Find any project that VS Code remembers by a part of its name or path, and with the gear beside it every repository on this computer. ↑ ↓ Enter take one, Shift+Del takes it off VS Code's list. When nothing is found, Enter starts a new project of that name |
 | Ctrl+N | New file. A name that ends with `/` is a folder |
 | click, double click | Open and stay, open and leave |
 | Space, Ctrl+click, Shift+click, marquee | Select: blue in the repository, red in the open tabs. Only one of the two has a selection: beginning one ends the other |
@@ -74,6 +74,22 @@ works. A label can be changed in settings.json (`name`).
   it without git. Esc gives up the switch.
 - Agents start once VS Code has loaded its extensions, some seconds after the project appears.
 
+## A new project
+
+Type its name in the projects and take "New project", which is lit when no project matches. A full path, such as
+`D:\work\pawn`, says where it goes as well. Without a search, "New project…" stands under the recent ones.
+
+One card asks for the rest, and nothing is made before Enter or "Create":
+
+- The name, and the folder it goes in: beside the current project, unless you type or choose another. The line on top tells
+  the whole path, or why it cannot go there.
+- `git init`, ticked at first. It is out of use inside a repository, and where no git of the list works.
+- A `README.md` with the name as its title, not ticked at first.
+- What the switch card asks: the agents for the terminal, and whether to use a new window.
+
+The ticks are kept for the next time. If a step fails, git for example, what was made is taken away again, and the card comes
+back with the reason and with what you filled in. New projects cannot be made in WSL for now.
+
 ## How it works
 
 | What | From where |
@@ -85,6 +101,7 @@ works. A label can be changed in settings.json (`name`).
 | Search in files | the `rg.exe` that comes with VS Code |
 | Repositories | `.git` folders on the drives, and in WSL for a git that is ticked |
 | Commits in the preview | `git log` |
+| A new project | enderpearl makes the folder, and runs `git init` in it |
 
 The helper (`helper/`) is a VS Code extension of one file without any interface. enderpearl installs it once per
 version. It talks to enderpearl over a named pipe of this computer only. After a change in `helper/`, raise the version in its

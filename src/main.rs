@@ -345,7 +345,7 @@ fn file(name: &str) -> Option<&'static [u8]> {
         };
     }
     files!(
-        "index.html", "overlay.css", "theme.css", "app.js", "card.js", "choice.js", "commands.js", "core.js", "discard.js",
+        "index.html", "overlay.css", "theme.css", "app.js", "card.js", "choice.js", "commands.js", "core.js", "create.js", "discard.js",
         "gits.js", "keys.js", "model.js", "preview.js", "projects.js", "repository.js", "search.js", "switch.js", "switcher.js", "tabs.js",
         "tree.js", "font/inter-latin.woff2", "font/inter-vietnamese.woff2",
     )

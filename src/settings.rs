@@ -17,6 +17,9 @@ pub struct Settings {
     /// Whether a project opens without the tabs it had the last time.
     pub clear_tabs: bool,
     pub new_window: bool,
+    /// What a new project begins with: a repository, and a README with its name.
+    pub git_init: bool,
+    pub readme: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -38,6 +41,8 @@ impl Default for Settings {
             git: [("Windows", "git"), ("WSL", "wsl git")].map(off).into(),
             clear_tabs: true,
             new_window: false,
+            git_init: true,
+            readme: false,
         }
     }
 }

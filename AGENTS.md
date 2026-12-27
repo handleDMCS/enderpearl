@@ -27,6 +27,7 @@ It stands alone. Do not add code, styles or paths that depend on another project
 | `ui/projects.js`, `ui/switcher.js` | The project card: what is in it, and how it unfolds |
 | `ui/preview.js` | The panel on the left. The other parts tell it what the user is on: `look()` |
 | `ui/switch.js`, `ui/gits.js` | The card before a switch, and the one behind the gear. Both are a `ui/card.js` with `ui/commands.js` in it |
+| `ui/create.js` | What the switch card asks of a new project |
 | `ui/choice.js`, `ui/discard.js` | The plain questions |
 | `ui/keys.js` | The list of the keys that work right now. `legend()` in `ui/app.js` fills it |
 
@@ -60,6 +61,9 @@ The owner chose these. Ask before changing one.
   to see whether a file is there: ask `wsl::asleep` first.
 - The preview of a project is its README, or else its last commits, or else it says that neither is there.
 - A project that is new to VS Code and in no repository is asked about `git init`, after the switch card.
+- A new project is made from one card, the switch card with more in it, and has no second question about git. Nothing
+  is made before "Create". If it cannot be made, the card comes back with the reason and what was filled in. None can be
+  made in WSL for now.
 - Nothing is lost without a question: deleting asks and goes to the Recycle Bin, and VS Code asks
   about unsaved changes.
 

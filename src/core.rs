@@ -314,7 +314,9 @@ impl Core {
             "commits" => return self.git(Path::new(&text("path"))).and_then(|(git, path)| git::commits(&git, &path)),
             "fresh" => return Ok(self.is_fresh(Path::new(&text("path"))).into()),
             "init" => return self.git(Path::new(&text("path"))).and_then(|(git, path)| git.run(&path, &["init"])).map(Value::from),
-            "pick" => return Ok(self.pick()),
+            "pick" => return Ok(self.pick(&text("folder"))),
+            "room" => return Ok(self.room(&text("folder"), &text("name"))),
+            "make" => return self.make(&text("folder"), &text("name"), args["readme"] == true, args["init"] == true),
             "switch" => return done(self.switch(&self.target(project)?, Path::new(&text("path")), args["focusOnly"] == true)),
             "forget" => return done(self.forget(Path::new(&text("path")))),
             "settings" => {
@@ -528,14 +530,39 @@ impl Core {
         }
     }
 
-    fn pick(&self) -> Value {
+    /// Whether a new project can go there, and whether git can start in it: "free", "inside" a repository
+    /// already, or "none" in the list for this folder.
+    fn room(&self, folder: &str, name: &str) -> Value {
+        let path = match newcomer(folder, name) {
+            Ok(path) => path,
+            Err(problem) => return json!({ "problem": problem }),
+        };
+        let git = match Git::for_folder(&self.settings.lock().unwrap().git, &path) {
+            None => "none",
+            Some(_) if git::is_in_repository(&path) => "inside",
+            Some(_) => "free",
+        };
+        json!({ "path": path, "git": git })
+    }
+
+    fn make(&self, folder: &str, name: &str, readme: bool, init: bool) -> Reply {
+        let path = newcomer(folder, name)?;
+        let git = if init { Some(self.git(&path)?) } else { None };
+        project::begin(&path, readme, || git.map_or(Ok(()), |(git, path)| git.run(&path, &["init"]).map(drop)))?;
+        Ok(named(&path))
+    }
+
+    /// Asks for a folder with the dialog of Windows. `from`: the one a new project goes in so far.
+    fn pick(&self, from: &str) -> Value {
         self.picking.store(true, Ordering::Relaxed);
-        let mut dialog = rfd::FileDialog::new().set_title("Open a project folder");
+        let title = if from.is_empty() { "Open a project folder" } else { "Choose the folder that the new project goes in" };
+        let mut dialog = rfd::FileDialog::new().set_title(title);
         if let Some(owner) = self.overlay.get() {
             dialog = dialog.set_parent(&Owner(*owner));
         }
-        if let Some(parent) = self.root().ok().as_deref().and_then(Path::parent) {
-            dialog = dialog.set_directory(parent);
+        let from = Some(PathBuf::from(from)).filter(|from| from.is_absolute() && wsl::asleep(from).is_none());
+        if let Some(start) = from.or_else(|| self.root().ok()?.parent().map(Path::to_owned)) {
+            dialog = dialog.set_directory(start);
         }
         let picked = dialog.pick_folder();
         self.picking.store(false, Ordering::Relaxed);
@@ -626,6 +653,15 @@ impl Core {
 /// letter by letter, so it gets the one from the list.
 fn as_listed(path: PathBuf, list: &[PathBuf]) -> PathBuf {
     list.iter().find(|listed| win::same_path(listed, &path)).cloned().unwrap_or(path)
+}
+
+/// The folder that a new project will be, as the user has typed where it goes. Not in WSL for now.
+fn newcomer(folder: &str, name: &str) -> Result<PathBuf, String> {
+    let folder = PathBuf::from(folder.trim().replace('/', "\\"));
+    if wsl::place(&folder).is_some() {
+        return Err("New projects cannot be made in WSL for now.".into());
+    }
+    project::room(&folder, name.trim())
 }
 
 fn named(path: &Path) -> Value {
@@ -724,6 +760,39 @@ mod tests {
         assert!(core.session.lock().unwrap().pending.is_none());
         core.end();
         drop(new);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// With the git of Windows, where there is one.
+    #[test]
+    fn a_new_project_is_made_with_what_was_ticked_or_not_at_all() {
+        let home = std::env::temp_dir().join(format!("enderpearl-make-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let core = Core::new(home.clone(), Settings::default(), |_| {});
+        let ask = |name: &str, args: Value| core.handle(name, args, None);
+        let folder = home.to_str().unwrap().replace('\\', "/");
+        let room = |name: &str| ask("room", json!({ "folder": folder, "name": name })).unwrap();
+        assert_eq!(room(" pawn "), json!({ "path": home.join("pawn"), "git": "free" }));
+        assert!(room("a|b")["problem"].is_string());
+        let in_wsl = json!({ "folder": "//wsl.localhost/no-such-distro/home", "name": "a" });
+        assert!(ask("room", in_wsl.clone()).unwrap()["problem"].as_str().unwrap().contains("WSL"));
+        assert!(ask("make", in_wsl).unwrap_err().contains("WSL"));
+        let plain = ask("make", json!({ "folder": folder, "name": "plain" })).unwrap();
+        assert_eq!(plain, json!({ "path": home.join("plain"), "name": "plain" }));
+        assert_eq!(std::fs::read_dir(home.join("plain")).unwrap().count(), 0);
+        assert!(room("plain")["problem"].as_str().unwrap().ends_with("is there already."));
+        if Git::new("git").unwrap().run(&home, &["--version"]).is_ok() {
+            ask("make", json!({ "folder": folder, "name": "pawn", "readme": true, "init": true })).unwrap();
+            assert!(home.join(r"pawn\.git").is_dir() && home.join(r"pawn\README.md").is_file());
+            let inner = ask("room", json!({ "folder": home.join("pawn"), "name": "part" })).unwrap();
+            assert_eq!(inner["git"], "inside");
+        }
+        core.settings.lock().unwrap().git[0].command = "no-such-git".into();
+        let error = ask("make", json!({ "folder": folder, "name": "late", "readme": true, "init": true })).unwrap_err();
+        assert!(error.contains("did not start"), "{error}");
+        assert!(!home.join("late").exists());
+        core.settings.lock().unwrap().git.clear();
+        assert_eq!(room("late")["git"], "none");
         std::fs::remove_dir_all(home).unwrap();
     }
 

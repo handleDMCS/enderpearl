@@ -202,6 +202,23 @@
     return exists.has(fold(path)) ? null : { path, directory };
   }
 
+  const inWsl = path => /^\\\\wsl(\.localhost|\$)\\/i.test(path);
+
+  // The folder around a folder. That of a drive, or of a share on the network, is itself.
+  function parent(path) {
+    const root = /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+)/i.exec(path)?.[0] ?? '';
+    const up = path.replace(/\\+$/, '').replace(/\\[^\\]*$/, '');
+    return up.length > root.length ? up : root;
+  }
+
+  // The new project that a query names: { folder, name }, or null when it is no name for a folder.
+  // It goes beside the others, unless the query is a full path.
+  function proposed(query, beside) {
+    const [, folder, name] = /^([a-z]:[\\/](?:.*[\\/])?)?([^\\/]+)[\\/]?$/i.exec(query.trim()) || [];
+    if (!name || !creatable(name, new Set())) return null;
+    return { folder: folder ? parent(folder.replace(/[\\/]+/g, '\\') + name) : beside, name };
+  }
+
   // The selected files, and the folders selected as a whole (they end in "/").
   // Each belongs to the one gesture that added it: a later marquee over it does
   // not take it away from the earlier one.
@@ -384,7 +401,7 @@
   }
 
   const model = {
-    build, ancestors, rows, completions, shared, spans, occurrences, pieces, fold, ranked, creatable, found, program, projects,
+    build, ancestors, rows, completions, shared, spans, occurrences, pieces, fold, ranked, creatable, inWsl, parent, proposed, found, program, projects,
     place, readme, Selection,
   };
   if (typeof module === 'object') module.exports = model;

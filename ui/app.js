@@ -44,10 +44,12 @@
     saved = saved.then(() => call('settings', snapshot)).catch(error => notify(error.message));
     return saved;
   }
-  const ask = mount('switch', card, { behind: parts, save });
+  const ask = mount('switch', card, {
+    behind: parts, save, check: place => call('room', place), browse: folder => call('pick', { folder }).catch(() => null),
+  });
   const gits = mount('gits', gitCard, { behind: parts, save, scan });
   const projects = mount('projects', history, {
-    call, notify, look, switchTo, scan: () => scan('due'), rest: () => search.field,
+    call, notify, look, switchTo, make, scan: () => scan('due'), rest: () => search.field,
     configure: () => gits.open(state.settings).then(() => search.focus()),
   });
   const tabs = mount('tabs', rail, { call, notify, look, claim: () => repository.clear(), above: () => search.focus() });
@@ -82,6 +84,28 @@
     options: [{ label: 'Cancel', value: null }, { label: 'Open without git', value: false }, { label: 'git init', value: true, main: true }],
   });
 
+  // What the card has to know of the window that a switch leaves.
+  const leaving = () => ({ settings: state.settings, terminals: state.terminals, unsaved: state.tabs.filter(tab => tab.dirty).length, closed: state.code === 'closed' });
+
+  // A new project: one card asks for all of it. When it cannot be made, the card comes back with the
+  // reason, and with what the user has filled in.
+  async function make(given) {
+    const current = session;
+    notify('');
+    let project = null;
+    while (!project) {
+      const wanted = await ask({ create: given, ...leaving() });
+      if (!wanted) return search.focus();
+      if (!await saved && current === session && !await save(state.settings)) return search.focus();
+      if (current !== session) return;
+      try { project = await call('make', wanted); } catch (error) { given = { ...wanted, problem: error.message }; }
+    }
+    try { await call('switch', { path: project.path }); } catch (error) {
+      notify(error.message);
+      search.focus();
+    }
+  }
+
   async function switchTo(project) {
     const current = session;
     notify('');
@@ -90,7 +114,7 @@
     const there = project.open && project.path !== state.project?.path;
     if (!there) {
       const fresh = call('fresh', { path: project.path }).catch(() => false);
-      const yes = await ask({ project, settings: state.settings, terminals: state.terminals, unsaved: state.tabs.filter(tab => tab.dirty).length, closed: state.code === 'closed' });
+      const yes = await ask({ project, ...leaving() });
       if (!yes) return search.focus();
       if (!await saved && current === session && !await save(state.settings)) return search.focus();
       const first = await fresh;

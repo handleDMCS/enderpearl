@@ -528,29 +528,31 @@ test('typing in the picker finds projects by any part of their name or path', ()
   assert.equal(await count('projects'), 0);
   await view.keyboard.type('wiz');
   // The name that starts with it, from the ten, then an older one that VS Code still knows.
-  assert.deepEqual(await listed(view), ['wizard_cli', 'wiz_tree', 'Open folder…']);
+  assert.deepEqual(await listed(view), ['wizard_cli', 'wiz_tree', 'New project wiz', 'Open folder…']);
   assert.equal(await at(view), 'wizard_cli');
   assert.deepEqual(await view.locator('.history mark').allTextContents(), ['wiz', 'wiz']);
   await key('ArrowDown');
   assert.equal(await at(view), 'wiz_tree');
   await view.keyboard.type('_'); // typing goes on where the cursor is, and lights the best one again
-  assert.deepEqual([await listed(view), await at(view)], [['wiz_tree', 'Open folder…'], 'wiz_tree']);
+  assert.deepEqual([await listed(view), await at(view)], [['wiz_tree', 'New project wiz_', 'Open folder…'], 'wiz_tree']);
   await key('Enter');
   assert.match(await view.locator('.ui-switch .card').innerText(), /Switch to wiz_tree\?/);
   assert.equal(await count('projects'), 1);
   await key('Escape', 'ArrowUp');
-  assert.equal((await listed(view)).length, 8, 'the search is over');
+  assert.equal((await listed(view)).length, 9, 'the search is over');
   await view.keyboard.type('OOGLE');
-  assert.deepEqual(await listed(view), ['google_demo', 'notes', 'Open folder…'], 'the path counts too, after the names');
+  assert.deepEqual(await listed(view), ['google_demo', 'notes', 'New project OOGLE', 'Open folder…'], 'the path counts too, after the names');
   assert.deepEqual(await view.locator('.history small mark').allTextContents(), ['oogle']);
   await view.keyboard.press('Control+a');
   await view.keyboard.type('f:/be');
   assert.equal(await at(view), 'beacon', 'the current project, when nothing else is found');
-  await view.keyboard.type('xx');
-  assert.equal(await at(view), 'NONE');
+  await view.keyboard.type('xx/');
+  assert.equal(await at(view), 'New project bexx', 'nothing is found, so it can be a new one');
   assert.match(await view.locator('.history .recents').innerText(), /No matching projects/);
+  await view.keyboard.type('?');
+  assert.equal(await at(view), 'NONE', 'that is no name for one');
   await key('Enter');
-  assert.equal(await count('pick'), 0, 'Enter without a match does nothing');
+  assert.equal(await count('pick') + await view.locator('.ui-switch .card:visible').count(), 0, 'Enter without a match does nothing');
   assert.equal(await view.locator('.filter input').inputValue(), '', 'no letter went to the file search');
   assert.equal(await count('switch'), 0);
   // Shift+Del takes the lit one off the list, and the next one is lit.
@@ -569,7 +571,7 @@ test('the picker with the mouse: it unfolds under it, and a click takes a projec
   assert.equal(await entry('excalidraw').isVisible(), true);
   await view.locator('.history .current input').click();
   await view.keyboard.type('spec');
-  assert.deepEqual(await listed(view), ['SpecAdapt', 'Open folder…']);
+  assert.deepEqual(await listed(view), ['SpecAdapt', 'New project spec', 'Open folder…']);
   await entry('SpecAdapt').click();
   assert.match(await view.locator('.ui-switch .card').innerText(), /Switch to SpecAdapt\?/);
   await key('Escape');
@@ -745,7 +747,7 @@ test('the repositories that git finds come into the project search while it runs
     scans.git = { count: 1, scanned: true, on: true };
     ender.emit('projects', answers.projects());
   });
-  assert.deepEqual(await listed(view), ['pawnarchy', 'Open folder…']);
+  assert.deepEqual(await listed(view), ['pawnarchy', 'New project pawn', 'Open folder…']);
   assert.doesNotMatch(await view.locator('.history .recents').innerText(), /Looking/);
   await key('Shift+Delete');
   assert.equal(await count('forget'), 0, 'VS Code has no such entry');
@@ -766,7 +768,7 @@ test('news of a scan that overtakes the answer to the search is not lost', () =>
   await key('ArrowUp');
   await view.keyboard.type('pawn');
   await pause(120);
-  assert.deepEqual(await listed(view), ['pawn', 'Open folder…']);
+  assert.deepEqual(await listed(view), ['pawn', 'New project pawn', 'Open folder…']);
 }));
 
 test('a new project is asked about git init, after the switch card', () => on({}, async ({ view, key, last, count, text }) => {
@@ -795,6 +797,128 @@ test('a new project is asked about git init, after the switch card', () => on({}
   await key('Enter');
   assert.equal(await text('.notice'), 'git did not start');
   assert.equal(await count('switch'), 2);
+}));
+
+// The card of a new project, by its parts.
+const making = view => {
+  const card = view.locator('.ui-switch .card');
+  return { card, name: card.getByLabel('Name', { exact: true }), folder: card.getByLabel('Folder', { exact: true }), place: card.locator('.place'),
+    go: card.locator('.go'), init: card.getByLabel('git init'), readme: card.getByLabel('README.md') };
+};
+
+test('a new project: its name is typed in the picker, one card asks for the rest, and it opens', () => on({}, async ({ view, key, last, count }) => {
+  const { card, name, folder, place, go, init, readme } = making(view);
+  await key('ArrowUp');
+  await view.keyboard.type('pawn');
+  assert.equal(await at(view), 'New project pawn');
+  assert.equal((await told(view)).Enter, 'new project');
+  await key('Enter');
+  assert.deepEqual([await name.inputValue(), await folder.inputValue(), await place.innerText()], ['pawn', 'F:\\', 'F:\\pawn'], 'beside the current one');
+  assert.deepEqual([await init.isChecked(), await readme.isChecked()], [true, false]);
+  assert.match(await card.innerText(), /2 terminals[^]*Use a new window/);
+  assert.doesNotMatch(await card.innerText(), /Close all open tabs/, 'it has none');
+  assert.deepEqual(await told(view, '.ui-switch'), { Enter: 'Create', '↑ ↓': 'navigate', Esc: 'close' });
+  await key('Escape');
+  assert.equal(await count('make') + await count('switch') + await count('leave'), 0, 'Esc gives it up');
+  assert.equal(await at(view), 'SEARCH');
+
+  await key('ArrowUp');
+  await view.keyboard.type('pawn');
+  await key('Enter');
+  await view.keyboard.type(' 2'); // the cursor is behind the name
+  await key('ArrowDown', 'ArrowDown', 'ArrowDown', 'Space');
+  assert.equal((await last('settings')).readme, true);
+  await key('Enter');
+  assert.deepEqual(await last('make'), { folder: 'F:\\', name: 'pawn 2', init: true, readme: true });
+  assert.deepEqual(await last('switch'), { path: 'F:\\pawn 2' });
+  assert.equal(await count('fresh') + await count('init'), 0, 'there is no second question');
+}));
+
+test('a new project goes only where there is room, and starts git only where it can', () => on({}, async ({ view, key, last, count, pause }) => {
+  const { name, folder, place, go, init } = making(view);
+  // The entry is there without a search, too. It has no name yet.
+  await key('ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowUp');
+  assert.equal(await at(view), 'New project…');
+  await key('Enter');
+  assert.equal(await place.innerText(), 'Type a name for it.');
+  assert.equal(await go.isDisabled(), true);
+  assert.equal('Enter' in await told(view, '.ui-switch'), false);
+  await view.keyboard.type('Notebook');
+  await view.waitForFunction(() => document.querySelector('.place.error')?.textContent === 'F:\\Notebook is there already.');
+  assert.equal(await go.isDisabled(), true);
+  await key('Enter');
+  assert.equal(await count('make'), 0);
+  // The next letter takes the reason away, at once.
+  await view.keyboard.type('s');
+  assert.deepEqual([await place.innerText(), await go.isDisabled()], ['F:\\Notebooks', false]);
+
+  await folder.fill('F:\\mono\\');
+  await pause(200);
+  assert.equal(await place.innerText(), 'F:\\mono\\Notebooks');
+  assert.deepEqual([await init.isDisabled(), await init.isChecked()], [true, false]);
+  assert.match(await making(view).card.innerText(), /In a repository already/);
+  await view.evaluate(() => { answers.pick = () => ({ path: 'D:\\work', name: 'work', open: false }); });
+  await making(view).card.getByRole('button', { name: 'Choose another folder' }).click();
+  await view.waitForFunction(() => document.querySelector('.place').textContent === 'D:\\work\\Notebooks');
+  assert.deepEqual(await last('pick'), { folder: 'F:\\mono\\' });
+  await pause(50);
+  assert.equal(await init.isChecked(), true, 'the tick was only out of use there');
+  assert.equal(await count('settings'), 0);
+  // An answer about an older name says nothing about this one.
+  await view.evaluate(() => {
+    const { room } = answers;
+    answers.room = async place => {
+      if (place.name !== 'slow') return room(place);
+      await new Promise(resolve => setTimeout(resolve, 250));
+      return { problem: 'too late' };
+    };
+  });
+  await name.fill('slow');
+  await pause(180);
+  await name.fill('quick');
+  await pause(400);
+  assert.equal(await place.innerText(), 'D:\\work\\quick');
+  await key('Enter');
+  assert.deepEqual(await last('make'), { folder: 'D:\\work', name: 'quick', init: true, readme: false });
+}));
+
+test('from a project in WSL, a new one goes beside the last project that is not there', () => on({}, async ({ view, key, state }) => {
+  const { folder, place } = making(view);
+  const project = { path: '\\\\wsl.localhost\\Ubuntu\\home\\me\\site', name: 'site', open: true };
+  await view.evaluate(state => ender.emit('open', state), { ...state, project, recents: [project, state.recents[4], ...state.recents] });
+  await key('ArrowUp');
+  await view.keyboard.type('pawn');
+  await key('Enter');
+  assert.deepEqual([await folder.inputValue(), await place.innerText()], ['C:\\Users\\me\\Documents', 'C:\\Users\\me\\Documents\\pawn']);
+}));
+
+test('a new project that could not be made comes back with the reason and what was filled in', () => on({}, async ({ view, key, last, count, text }) => {
+  const { name, place, init } = making(view);
+  await view.evaluate(() => {
+    const { make } = answers;
+    answers.make = wanted => { if (wanted.init) throw Error('git did not start'); return make(wanted); };
+  });
+  await key('ArrowUp');
+  await view.keyboard.type('d:/work/pawn');
+  await key('Enter', 'Enter');
+  await view.waitForFunction(() => document.querySelector('.place.error')?.textContent === 'git did not start');
+  await view.waitForTimeout(100);
+  assert.equal(await place.innerText(), 'git did not start', 'also when there is room for it');
+  assert.equal(await name.inputValue(), 'pawn');
+  assert.equal(await count('switch'), 0);
+  await init.click();
+  assert.equal(await place.innerText(), 'd:\\work\\pawn');
+  await key('Enter');
+  assert.deepEqual(await last('make'), { folder: 'd:\\work', name: 'pawn', init: false, readme: false });
+  assert.deepEqual(await last('switch'), { path: 'd:\\work\\pawn' });
+  // It is there now, so what is left to go wrong is told as for any other project.
+  await view.evaluate(() => { answers.switch = () => { throw Error('VS Code is busy'); }; });
+  await key('ArrowUp');
+  await view.keyboard.type('rook');
+  await key('Enter', 'Enter');
+  await view.waitForFunction(() => document.querySelector('.notice').textContent);
+  assert.equal(await text('.notice'), 'VS Code is busy');
+  assert.equal(await count('make'), 3);
 }));
 
 test('the preview: the README of the project, or its commits, or that there is nothing', () => on({}, async ({ view, key, pause, text, count }) => {
