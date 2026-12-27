@@ -383,6 +383,14 @@ pub fn plain(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
+/// The drives that are built in: C:\, D:\ and so on. No disc, stick or share.
+pub fn drives() -> Vec<PathBuf> {
+    const FIXED: u32 = 3;
+    let there = unsafe { GetLogicalDrives() };
+    let all = (0..26u8).filter(|n| there & (1 << n) != 0).map(|n| format!("{}:\\", (b'A' + n) as char));
+    all.filter(|root| unsafe { GetDriveTypeW(wide(root).as_ptr()) } == FIXED).map(PathBuf::from).collect()
+}
+
 /// Moves files and folders to the Recycle Bin. Windows asks first where there is none.
 pub fn recycle(owner: isize, paths: &[PathBuf]) -> std::result::Result<(), String> {
     let mut from: Vec<u16> = paths.iter().flat_map(wide).collect();

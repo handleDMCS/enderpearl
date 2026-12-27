@@ -179,19 +179,16 @@
     return common !== query && holds && !choices.includes(common) ? common : '';
   }
 
-  // The row of a search tree that Enter should take: the file whose own name
-  // fits the query best, the shorter path on a tie. -1 when no file matches.
-  function best(rows, query) {
+  // The files that a search tree has found, the best first: those whose own name fits the
+  // query best, the shorter path on a tie, and then as they stand in the tree.
+  function ranked(rows, query) {
     const wanted = fold(query.trim()).split('/').at(-1);
-    let found = -1, score = Infinity;
-    rows.forEach((row, i) => {
-      if (row.directory || !row.hit) return;
-      const name = fold(row.name);
-      const rank = name === wanted ? 0 : name.replace(/\.[^.]*$/, '') === wanted ? 1 : name.startsWith(wanted) ? 2 : name.includes(wanted) ? 3 : 4;
-      const own = rank * 10_000 + Math.min(row.path.length, 9999);
-      if (own < score) [found, score] = [i, own];
-    });
-    return found;
+    const score = ({ name, path }) => {
+      const own = fold(name);
+      const rank = own === wanted ? 0 : own.replace(/\.[^.]*$/, '') === wanted ? 1 : own.startsWith(wanted) ? 2 : own.includes(wanted) ? 3 : 4;
+      return rank * 10_000 + Math.min(path.length, 9999);
+    };
+    return rows.filter(row => row.hit && !row.directory).map(row => [score(row), row]).sort(([a], [b]) => a - b).map(([, row]) => row);
   }
 
   // What a query would create: { path, directory }, or null when it is no usable
@@ -258,14 +255,19 @@
   }
 
   // The rows of a full-text search: the files with their folders, as in the
-  // search for paths, and under each file its matching lines.
-  function found(files) {
+  // search for paths, and under each file its matching lines, unless folded(file).
+  function found(files, folded = () => false) {
     const byPath = new Map(files.map(file => [file.path, file]));
     const result = [];
     for (const row of rows(build(byPath.keys()))) {
       const file = byPath.get(row.path);
-      result.push({ ...row, open: false, fixed: true, hit: !!file, count: file?.matches.length });
-      for (const match of file?.matches || []) {
+      if (!file) {
+        result.push({ ...row, open: false, fixed: true, hit: false });
+        continue;
+      }
+      const open = !folded(file);
+      result.push({ ...row, open, folds: true, hit: true, count: file.matches.length, first: file.matches[0] });
+      for (const match of open ? file.matches : []) {
         result.push({ ...match, path: row.path, name: match.text, depth: row.depth + 1, marks: match.spans, match: true });
       }
     }
@@ -291,7 +293,100 @@
     return found.sort((a, b) => a.rank - b.rank);
   }
 
-  const model = { build, ancestors, rows, completions, shared, spans, occurrences, pieces, fold, best, creatable, found, program, projects, Selection };
+  // Where the matches lie in the line itself, for a match whose text was cut and shows them elsewhere.
+  function place({ column, spans }, length) {
+    const by = column - spans[0][0];
+    return spans.map(([start, end]) => [start + by, Math.min(end + by, length)]).filter(([start, end]) => start < end);
+  }
+
+  // The text of a line of Markdown as [{ text, style? }], where style is code, strong or em.
+  // Pictures are dropped, and of links and HTML only the words are left.
+  function inline(line) {
+    const codes = [];
+    const rest = line.replace(/(`+)(.+?)\1(?!`)/g, (_, ticks, code) => '\0' + (codes.push(code.trim()) - 1) + '\0')
+      .replace(/!\[[^\]]*\](\([^)]*\)|\[[^\]]*\])/g, '')
+      .replace(/\[([^[\]]*)\](\([^)]*\)|\[[^\]]*\])/g, '$1')
+      .replace(/<(https?:[^>\s]+)>/g, '$1')
+      .replace(/<\/?[a-z][^>]*>/gi, '');
+    const parts = [];
+    const plain = text => text.replace(/\\([\\`*_{}[\]()#+\-.!<>|])/g, '$1').replace(/&(nbsp|amp|lt|gt|quot|#39);/g, (_, name) => ({ nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"' })[name] ?? "'");
+    (function walk(text, style) {
+      for (const piece of text.split(/(\0\d+\0|\*\*.+?\*\*|(?<!\w)__.+?__(?!\w)|(?<![\w*])\*[^*\s][^*]*\*(?![\w*])|(?<!\w)_[^_\s][^_]*_(?!\w))/)) {
+        const code = /^\0(\d+)\0$/.exec(piece), strong = /^(\*\*|__)(.+)\1$/.exec(piece), em = /^([*_])(.+)\1$/.exec(piece);
+        if (code) parts.push({ text: codes[code[1]], style: 'code' });
+        else if (strong) walk(strong[2], 'strong');
+        else if (em) walk(em[2], style || 'em');
+        else if (piece) parts.push(style ? { text: plain(piece), style } : { text: plain(piece) });
+      }
+    })(rest);
+    return parts.some(({ text }) => text.trim()) ? parts : [];
+  }
+
+  // The start of a README, as the blocks that a small preview can show: { type, parts }, where type is
+  // h1 to h6, p, li (with its depth and mark) or quote; { type: 'code', text }; { type: 'table', rows }.
+  // No full Markdown: what it does not know, it shows as text. Badges, pictures and comments are dropped.
+  function readme(source, most = 60) {
+    const lines = source.replace(/\r\n?/g, '\n').replace(/^---\n[^]*?\n---\n/, '').replace(/<!--[^]*?-->/g, '').split('\n');
+    const blocks = [];
+    let open = null; // the block that the next line can go on with
+    const start = (type, text, more) => blocks.push(open = { type, text, ...more });
+    for (let i = 0; i < lines.length && blocks.length <= most * 2; i++) {
+      const line = lines[i];
+      const fence = /^(\s*)(`{3,}|~{3,})/.exec(line);
+      if (fence) {
+        const code = [];
+        while (++i < lines.length && !lines[i].trim().startsWith(fence[2])) code.push(lines[i].startsWith(fence[1]) ? lines[i].slice(fence[1].length) : lines[i]);
+        start('code', code.join('\n'));
+        open = null;
+        continue;
+      }
+      const heading = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line), item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+      const quote = /^\s*>\s?(.*)$/.exec(line), under = /^ {0,3}(=+|-+)\s*$/.exec(line);
+      if (!line.trim()) {
+        if (open?.type === 'code') open.text += '\n';
+        else if (open?.type !== 'li') open = null; // what is indented after an item belongs to it, and is no code
+        else open.gap = true;
+      } else if (open?.type === 'p' && under) {
+        open.type = under[1][0] === '=' ? 'h1' : 'h2';
+        open = null;
+      } else if (/^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(line) || /^ {0,3}\[[^\]]+\]:\s/.test(line)) open = null; // a rule, or the address of a link
+      else if (heading) {
+        start('h' + heading[1].length, heading[2]);
+        open = null;
+      } else if (/^( {4}|\t)/.test(line) && (!open || open.type === 'code')) {
+        const text = line.replace(/^( {4}|\t)/, '');
+        if (open) open.text += '\n' + text;
+        else start('code', text);
+      } else if (item) {
+        const depth = Math.min(3, Math.floor(item[1].replaceAll('\t', '    ').length / 2));
+        const task = /^\[([ xX])\]\s+/.exec(item[3]);
+        start('li', task ? item[3].slice(task[0].length) : item[3], { depth, mark: task ? (task[1] === ' ' ? '☐' : '☑') : /\d/.test(item[2]) ? item[2] : '•' });
+      } else if (/^\s*\|.*\|\s*$/.test(line)) {
+        if (/^[\s|:-]+$/.test(line)) continue; // the line under the head
+        if (open?.type !== 'table') start('table', '', { rows: [] });
+        open.rows.push(line.trim().slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim()));
+      } else if (quote) {
+        const text = quote[1].replace(/^\[!\w+\]\s*$/, '');
+        if (open?.type === 'quote') open.text = (open.text + ' ' + text).trim();
+        else start('quote', text);
+      } else if (open && open.type !== 'code' && open.type !== 'table' && !open.gap) open.text += ' ' + line.trim();
+      else start('p', line.trim());
+    }
+    const shown = blocks.flatMap(({ type, text, rows, depth, mark }) => {
+      if (type === 'code') return text.trim() ? [{ type, text: text.replace(/^\n+|\s+$/g, '') }] : [];
+      if (type === 'table') return [{ type, rows: rows.map(cells => cells.map(inline)) }];
+      const parts = inline(text);
+      if (!parts.length) return [];
+      const html = type === 'p' && /^\s*<h([1-6])\b/i.exec(text);
+      return [{ type: html ? 'h' + html[1] : type, parts, ...(type === 'li' && { depth, mark }) }];
+    });
+    return { blocks: shown.slice(0, most), more: shown.length > most };
+  }
+
+  const model = {
+    build, ancestors, rows, completions, shared, spans, occurrences, pieces, fold, ranked, creatable, found, program, projects,
+    place, readme, Selection,
+  };
   if (typeof module === 'object') module.exports = model;
-  else globalThis.AIS.model = model;
+  else globalThis.Pearl.model = model;
 })();

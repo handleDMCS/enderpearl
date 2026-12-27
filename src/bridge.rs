@@ -59,6 +59,10 @@ impl Read for &Window {
 }
 
 impl Window {
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap().folder.clone()
+    }
+
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
     }

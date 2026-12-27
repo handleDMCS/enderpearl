@@ -12,6 +12,21 @@ const GROUPS = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh
 
 let socket = null, timer = null, soon = null, ended = false;
 
+// The app names what is in WSL as Windows sees it: \\wsl.localhost\Ubuntu\home\me. VS Code has a
+// name of its own for it, and opens it in a window of its Remote extension.
+const WSL = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(.*)$/i;
+function toRemote(path) {
+  const [, distro, rest] = WSL.exec(path) ?? [];
+  return distro ? Uri.from({ scheme: 'vscode-remote', authority: 'wsl+' + distro, path: rest.replaceAll('\\', '/') || '/' }) : Uri.file(path);
+}
+// A window without that extension can show such a file as well, under its name in Windows.
+const toUri = path => (vscode.env.remoteName === 'wsl' ? toRemote(path) : Uri.file(path));
+function toPath(uri) {
+  if (uri?.scheme === 'file') return uri.fsPath;
+  const [, distro] = (uri?.scheme === 'vscode-remote' && /^wsl\+(.+)$/i.exec(uri.authority)) || [];
+  return distro ? '\\\\wsl.localhost\\' + distro + uri.path.replaceAll('/', '\\') : null;
+}
+
 const tabs = () => window.tabGroups.all.flatMap(group => group.tabs);
 // What a tab shows. Some show no file: the settings, a web view, a terminal.
 const uriOf = ({ input }) => input?.uri ?? input?.modified ?? input?.textDiffs?.[0]?.modified;
@@ -22,15 +37,15 @@ function idOf(tab) {
 }
 
 function state() {
-  const folder = workspace.workspaceFolders?.find(({ uri }) => uri.scheme === 'file');
+  const folder = workspace.workspaceFolders?.map(({ uri }) => toPath(uri)).find(Boolean);
   return {
     version: manifest.version,
-    folder: folder?.uri.fsPath ?? null,
+    folder: folder ?? null,
     focused: window.state.focused,
     tabs: tabs().map(tab => {
       const uri = uriOf(tab);
       return {
-        id: idOf(tab), label: tab.label, file: uri?.scheme === 'file' ? uri.fsPath : null,
+        id: idOf(tab), label: tab.label, file: toPath(uri),
         active: tab.isActive && tab.group.isActive, dirty: tab.isDirty,
       };
     }),
@@ -38,11 +53,18 @@ function state() {
   };
 }
 
-const send = message => socket?.write(JSON.stringify(message) + '\n');
+const send = (message, line = socket) => {
+  if (line && line === socket && !line.destroyed) line.write(JSON.stringify(message) + '\n');
+};
+// Alt+E can come right after switching windows, before a burst of tab events settles.
+function report() {
+  clearTimeout(soon);
+  if (socket) send({ state: state() });
+}
 // One event of VS Code is often several: tell once, when they are over.
 function tell() {
   clearTimeout(soon);
-  soon = setTimeout(() => send({ state: state() }), 30);
+  if (socket) soon = setTimeout(report, 30);
 }
 
 const todo = {
@@ -52,8 +74,8 @@ const todo = {
       const preserveFocus = !(leave && i === files.length - 1);
       if (line) {
         const selection = new vscode.Range(line - 1, column, line - 1, end);
-        await window.showTextDocument(Uri.file(path), { preview: false, preserveFocus, selection });
-      } else await commands.executeCommand('vscode.open', Uri.file(path), { preview: false, preserveFocus });
+        await window.showTextDocument(toUri(path), { preview: false, preserveFocus, selection });
+      } else await commands.executeCommand('vscode.open', toUri(path), { preview: false, preserveFocus });
     }
   },
   async focus({ tab: id }) {
@@ -68,17 +90,17 @@ const todo = {
   },
   // Both as the Explorer does them: it shows them at once and its Ctrl+Z takes them back.
   async create({ path, directory }) {
-    if (directory) return workspace.fs.createDirectory(Uri.file(path));
+    if (directory) return workspace.fs.createDirectory(toUri(path));
     const edit = new vscode.WorkspaceEdit();
-    edit.createFile(Uri.file(path), { overwrite: false, ignoreIfExists: false });
+    edit.createFile(toUri(path), { overwrite: false, ignoreIfExists: false });
     if (!(await workspace.applyEdit(edit))) throw Error('VS Code could not make this file.');
   },
   async remove({ paths }) {
-    for (const path of paths) await workspace.fs.delete(Uri.file(path), { recursive: true, useTrash: true });
+    for (const path of paths) await workspace.fs.delete(toUri(path), { recursive: true, useTrash: true });
   },
-  forget: ({ path }) => commands.executeCommand('vscode.removeFromRecentlyOpened', path),
+  forget: ({ path }) => commands.executeCommand('vscode.removeFromRecentlyOpened', toRemote(path).toString()),
   switch: ({ path, newWindow }) =>
-    commands.executeCommand('vscode.openFolder', Uri.file(path), newWindow ? { forceNewWindow: true } : { forceReuseWindow: true }),
+    commands.executeCommand('vscode.openFolder', toRemote(path), newWindow ? { forceNewWindow: true } : { forceReuseWindow: true }),
   // Types each command into a terminal of its own. Not before the user trusts the project.
   async run({ commands: lines }) {
     if (!workspace.isTrusted) {
@@ -94,13 +116,14 @@ const todo = {
   },
 };
 
-async function receive({ id, name, args }) {
+async function receive(line, { id, name, args }) {
   try {
     if (!todo[name]) throw Error('The helper in VS Code is older than enderpearl. Reload this window.');
     await todo[name](args);
-    send({ id, ok: true });
+    // A restarted app on a new pipe can already be using this same request number.
+    send({ id, ok: true }, line);
   } catch (error) {
-    send({ id, ok: false, error: String(error?.message ?? error) });
+    send({ id, ok: false, error: String(error?.message ?? error) }, line);
   }
 }
 
@@ -111,30 +134,32 @@ function connect() {
   line.setEncoding('utf8');
   line.on('connect', () => {
     socket = line;
-    send({ state: state() });
+    report();
   });
   line.on('data', data => {
     const parts = (rest + data).split('\n');
     rest = parts.pop();
-    for (const part of parts) if (part) receive(JSON.parse(part));
+    for (const part of parts) if (part) receive(line, JSON.parse(part));
   });
   line.on('error', () => {}); // the app is not running; 'close' follows
   line.on('close', () => {
     if (socket === line) socket = null;
-    timer = setTimeout(connect, RETRY);
+    if (!ended) timer = setTimeout(connect, RETRY);
   });
 }
 
 exports.activate = context => {
   context.subscriptions.push(
     window.tabGroups.onDidChangeTabs(tell), window.tabGroups.onDidChangeTabGroups(tell),
-    window.onDidChangeWindowState(tell), window.onDidOpenTerminal(tell), window.onDidCloseTerminal(tell),
-    workspace.onDidChangeWorkspaceFolders(tell),
+    window.onDidChangeWindowState(report), window.onDidOpenTerminal(tell), window.onDidCloseTerminal(tell),
+    window.onDidChangeActiveTerminal(tell), window.onDidChangeTerminalState(tell),
+    workspace.onDidChangeWorkspaceFolders(report),
   );
   connect();
 };
 exports.deactivate = () => {
   ended = true;
   clearTimeout(timer);
+  clearTimeout(soon);
   socket?.destroy();
 };

@@ -4,13 +4,16 @@
 
 mod bridge;
 mod core;
+mod git;
 mod helper;
 mod icon;
+mod preview;
 mod project;
 mod search;
 mod settings;
 mod vscode;
 mod win;
+mod wsl;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,7 +172,7 @@ impl App {
 
         let picture = Arc::new(Mutex::new(Vec::new()));
         let shown = picture.clone();
-        let (asked, answer) = (core.clone(), sender(proxy));
+        let (asked, looked, answer) = (core.clone(), core.clone(), sender(proxy));
         let answer = Arc::new(answer);
         let page = WebViewBuilder::new_with_web_context(context);
         // Lets a test drive the page, with --remote-debugging-port. Not in release builds.
@@ -180,7 +183,7 @@ impl App {
         };
         let page = page
             .with_transparent(true)
-            .with_custom_protocol("ender".into(), move |_, request| serve(&request, &shown))
+            .with_custom_protocol("ender".into(), move |_, request| serve(&request, &shown, &looked))
             .with_url("ender://localhost/index.html")
             .with_ipc_handler(move |message| receive(message.body(), &asked, &answer))
             // The page is part of the program. Nothing may lead it elsewhere.
@@ -314,14 +317,14 @@ impl Tray {
     }
 }
 
-/// One request of the page: { id, name, args }. Each runs on its own thread, so a slow one never
+/// One request of the page: { id, name, args, project }. Each runs on its own thread, so a slow one never
 /// freezes the overlay.
 fn receive(body: &str, core: &Arc<Core>, answer: &Arc<impl Fn(Ui) + Send + Sync + 'static>) {
     let Ok(mut message) = serde_json::from_str::<Value>(body) else { return };
     let (core, answer) = (core.clone(), answer.clone());
     std::thread::spawn(move || {
         let args = message["args"].take();
-        let reply = core.handle(message["name"].as_str().unwrap_or_default(), args);
+        let reply = core.handle(message["name"].as_str().unwrap_or_default(), args, message["project"].as_str());
         let (ok, value) = match reply {
             Ok(value) => (true, value),
             Err(error) => (false, json!(error)),
@@ -330,27 +333,40 @@ fn receive(body: &str, core: &Arc<Core>, answer: &Arc<impl Fn(Ui) + Send + Sync 
     });
 }
 
-/// The files of the page, which are part of the program, and the picture behind the overlay.
-fn serve(request: &Request<Vec<u8>>, picture: &Mutex<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+/// A file of the page. One that is missing here stops the page, and then Alt+E does nothing: the test
+/// below compares this list with the folder.
+fn file(name: &str) -> Option<&'static [u8]> {
     macro_rules! files {
         ($($name:literal),* $(,)?) => {
-            match request.uri().path().trim_start_matches('/') {
-                $($name => Some(Cow::Borrowed(&include_bytes!(concat!("../ui/", $name))[..])),)*
-                "shot.bmp" => Some(Cow::Owned(picture.lock().unwrap().clone())),
+            match name {
+                $($name => Some(&include_bytes!(concat!("../ui/", $name))[..]),)*
                 _ => None,
             }
         };
     }
-    let body = files!(
-        "index.html", "overlay.css", "app.js", "model.js", "tree.js", "switcher.js", "repository.js", "tabs.js", "switch.js",
-        "skin/theme.css", "skin/core.js", "skin/discard.js", "skin/choice.js",
-        "font/inter-latin.woff2", "font/inter-vietnamese.woff2",
-    );
+    files!(
+        "index.html", "overlay.css", "theme.css", "app.js", "card.js", "choice.js", "commands.js", "core.js", "discard.js",
+        "gits.js", "keys.js", "model.js", "preview.js", "projects.js", "repository.js", "search.js", "switch.js", "switcher.js", "tabs.js",
+        "tree.js", "font/inter-latin.woff2", "font/inter-vietnamese.woff2",
+    )
+}
+
+/// The files of the page, which are part of the program, the picture behind the overlay, and the one
+/// in the preview.
+fn serve(request: &Request<Vec<u8>>, picture: &Mutex<Vec<u8>>, core: &Core) -> Response<Cow<'static, [u8]>> {
+    let name = request.uri().path().trim_start_matches('/');
+    let (pictured, bytes) = if name == "preview" { core.pictured.lock().unwrap().clone() } else { Default::default() };
+    let body = match name {
+        "shot.bmp" => Some(Cow::Owned(picture.lock().unwrap().clone())),
+        "preview" => Some(Cow::Owned(bytes)),
+        _ => file(name).map(Cow::Borrowed),
+    };
     let kind = match request.uri().path().rsplit('.').next().unwrap_or_default() {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" => "text/javascript; charset=utf-8",
         "woff2" => "font/woff2",
+        "/preview" => pictured,
         _ => "image/bmp",
     };
     let status = if body.is_some() { 200 } else { 404 };
@@ -360,4 +376,25 @@ fn serve(request: &Request<Vec<u8>>, picture: &Mutex<Vec<u8>>) -> Response<Cow<'
         .header("Cache-Control", "no-store")
         .body(body.unwrap_or_default())
         .expect("a valid response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_file_of_the_page_is_in_the_program() {
+        let page = String::from_utf8_lossy(file("index.html").unwrap());
+        for folder in ["", "font/"] {
+            for entry in std::fs::read_dir(format!("ui/{folder}")).unwrap().flatten() {
+                let name = format!("{folder}{}", entry.file_name().to_string_lossy());
+                if ![".html", ".css", ".js", ".woff2"].iter().any(|kind| name.ends_with(kind)) {
+                    continue; // the folder of the fonts, and their licence
+                }
+                let used = !name.ends_with(".js") || page.contains(&format!("src=\"{name}\""));
+                assert!(file(&name).is_some(), "{name} is not in files!");
+                assert!(used, "{name} is not in ui/index.html");
+            }
+        }
+    }
 }

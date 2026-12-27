@@ -1,7 +1,7 @@
 # enderpearl
 
 Alt+E: jump between VS Code projects, files and tabs. A small Windows program in Rust, with a tray icon
-and one overlay. Its look and its tree started in an earlier overlay for Google AI Studio.
+and one overlay.
 
 Install or update: `install.cmd`. To start it with Windows, tick "Start when I sign in" in the tray menu.
 
@@ -9,17 +9,54 @@ Install or update: `install.cmd`. To start it with Windows, tick "Start when I s
 
 | Key | What it does |
 |---|---|
-| Alt+E | Open, from any program. Again, or Esc: close |
-| type | Search paths. Tab completes, Enter opens and leaves, Ctrl+Enter opens and stays |
-| Ctrl+Shift+F | Search in all files, with VS Code's own ripgrep and its exclude settings. Ctrl+P: back to paths |
+| Alt+E | Open, from any program. Again: close |
+| Esc | One step back. What is open closes: a card, a question, a menu, a marquee being drawn. Then the selection ends and the keyboard goes back to the search. In the search it empties the text, which Ctrl+Z brings back. From the empty search, Esc closes enderpearl |
+| type | Search paths. The matches are listed under the field, the best first, and stand in the repository as a tree. Tab completes, Enter opens and leaves, Ctrl+Enter opens and stays |
+| Ctrl+F | Search in all files, with VS Code's own ripgrep and its exclude settings. Ctrl+P: back to paths. The lines are listed under the field, and the repository shows the files that have them. The lines of a file fold: click its arrow, or ← → once ↓ has gone to a row. More than 10 are folded at the start |
+| ↓ in the empty search | To the open tabs. ↑ on the first one goes back |
 | ↑ in the search | From the first row up to the recent projects, with the cursor on the previous one: Alt+E, ↑, Enter goes back to it |
-| type in the projects | Find any project that VS Code remembers by a part of its name or path. ↑ ↓ Enter take one, Shift+Del takes it off the list |
+| Tab in the empty search | To the recent projects too. Another Tab goes back, unless you did something there in between |
+| type in the projects | Find any project that VS Code remembers by a part of its name or path, and with the gear beside it every repository on this computer. ↑ ↓ Enter take one, Shift+Del takes it off VS Code's list |
 | Ctrl+N | New file. A name that ends with `/` is a folder |
 | click, double click | Open and stay, open and leave |
-| Space, Ctrl+click, Shift+click, marquee | Select. Enter opens the selection, Ctrl+Z takes back one step |
+| Space, Ctrl+click, Shift+click, marquee | Select: blue in the repository, red in the open tabs. Only one of the two has a selection: beginning one ends the other |
+| Enter, Tab with a selection | Blue: open it, Enter leaves and Tab stays. Red: close it. With nothing selected, and in the search, the keys do what they always do |
+| Ctrl+Z | Take back the last selection in this tree. In the open tabs, after that: open again what was closed last |
 | Del | Move the selection to the Recycle Bin, after a question. In the open tabs: close them |
 | middle click, ✕ | Close the tab of this file |
-| Shift+Tab | To the open tabs and back |
+| Shift+Tab | From the search to the open tabs, to the repository and back |
+
+At the bottom of the panel with the keyboard stands a list of the keys that work at this moment, and what each will do.
+It follows what you do: another row, a selection, a marquee while you draw it, an open menu. A card has a list of its own.
+
+## Preview
+
+The panel on the left shows what the cursor or the resting mouse is on, before you open it. In a window narrower than
+1180 pixels there is no room for it.
+
+- A file: its text, or its picture. For a match of a search in files: the place of the match. It is the file as saved.
+- A project or a folder: the start of its README, or else its last commits, or else that neither is there.
+- With the cursor on nothing: the current project.
+
+While the overlay is open, saving a file in the project updates its preview and runs the current search in files
+again. The tree follows new files, renames and deletions. Changes in a tab that has yet to be saved stay in VS Code.
+
+## Finding projects with git
+
+The gear beside the projects lists the gits of this computer: the one of Windows and the one in WSL, and others that you
+add, such as `wsl -d Debian git` or `"D:\my git\git.exe"`. The search of the projects goes through the repositories of
+those that are ticked, all in one list.
+
+- None is ticked at first, and a scan starts only for one that is. WSL needs memory: its first scan starts it. After that
+  it is scanned again only while it runs anyway, or with "Scan now".
+- git cannot list the repositories of a computer. So enderpearl looks for `.git` folders: on the built-in drives by
+  itself, which takes about a second, and inside WSL through the git there. It leaves out hidden folders, `node_modules`,
+  `AppData` and the folders of the system.
+- What was found is kept in `repositories.json` beside the settings. Windows is looked through again after a minute, when
+  you search the projects.
+- The tick is for the scan only. For the commits in the preview, and for `git init`, enderpearl takes the first git of the
+  list that fits the folder. It never starts WSL for a preview.
+- A project in WSL opens in a window of VS Code's WSL extension, which has to be installed.
 
 ## Switching projects
 
@@ -31,6 +68,10 @@ works. A label can be changed in settings.json (`name`).
 - Switching in the same window ends the terminals of that window, as VS Code always does. The card says so.
 - Files with unsaved changes are never dropped: VS Code asks about them before it leaves a project.
 - A project that is open in another window is gone to, without the card.
+- If that window closes just as you pick it, pick the project again to see the switch card.
+- The warning about terminals and unsaved tabs follows changes in VS Code while the card is open.
+- A folder that VS Code has never opened, and that is in no repository, brings a second question: `git init` first, or open
+  it without git. Esc gives up the switch.
 - Agents start once VS Code has loaded its extensions, some seconds after the project appears.
 
 ## How it works
@@ -42,10 +83,14 @@ works. A label can be changed in settings.json (`name`).
 | Open tabs without the helper | `User/workspaceStorage/<id>/state.vscdb`, read only |
 | Open, close, create, delete, terminals | the helper. Without it, files are opened with VS Code's command line, and tabs cannot be closed |
 | Search in files | the `rg.exe` that comes with VS Code |
+| Repositories | `.git` folders on the drives, and in WSL for a git that is ticked |
+| Commits in the preview | `git log` |
 
 The helper (`helper/`) is a VS Code extension of one file without any interface. enderpearl installs it once per
 version. It talks to enderpearl over a named pipe of this computer only. After a change in `helper/`, raise the version in its
 package.json, or the new helper is not installed.
+If VS Code asks for a reload after an update, reload the window to use the new helper. When it reconnects,
+its live tabs take over from the cached list.
 
 Settings are in `%LOCALAPPDATA%\enderpearl\settings.json`; the key is read at the start.
 
@@ -53,7 +98,13 @@ Settings are in `%LOCALAPPDATA%\enderpearl\settings.json`; the key is read at th
 
     cargo test
     node --test tests/model.test.js
+    node --test tests/helper.test.cjs
     PLAYWRIGHT_CORE=<folder> CHROMIUM=<program> node --test tests/page.test.cjs
+    cargo test this_computer -- --ignored --nocapture
+
+The last one scans the drives of Windows and tells how long that takes. No test starts WSL.
+
+AGENTS.md tells where things are and what to keep to.
 
 To try it beside the installed one, set `ENDERPEARL_HOME`, `ENDERPEARL_USER_DATA_DIR` and
 `ENDERPEARL_EXTENSIONS_DIR` to empty folders: it then uses a VS Code profile of its own.

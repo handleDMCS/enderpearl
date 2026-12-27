@@ -1,0 +1,44 @@
+/* The palette of enderpearl, light and dark. app.js sets color-scheme to that of VS Code, and
+   light-dark() follows it. */
+:root {
+  /* surfaces */
+  --bg-sidebar: light-dark(#f5f5f5, #191919);
+  --bg-elevated: light-dark(#fff, #1f1f1f);
+  --bg-dialog: light-dark(#fff, #282828);
+  --bg-hover: light-dark(rgba(28, 28, 28, 0.055), #323232);
+  --bg-active: light-dark(rgba(28, 28, 28, 0.08), #2a2a2a);
+  --scrim: light-dark(rgba(28, 28, 28, 0.28), rgba(0, 0, 0, 0.55));
+
+  /* text and lines */
+  --text: light-dark(#1c1c1c, #d4d4d4);
+  --text-secondary: light-dark(rgba(28, 28, 28, 0.68), #8c8c8c);
+  --text-disabled: light-dark(rgba(28, 28, 28, 0.56), #575757);
+  --border: light-dark(rgba(28, 28, 28, 0.17), #333);
+  --border-dialog: light-dark(rgba(28, 28, 28, 0.08), rgba(255, 255, 255, 0.12));
+
+  /* what the user has picked or is on */
+  --accent: light-dark(#0b6dd3, #87a9ff);
+
+  /* the main button of a card */
+  --button-bg: light-dark(#1c1c1c, #f1f3f5);
+  --button-fg: light-dark(#fff, #141416);
+
+  /* status */
+  --success: light-dark(#00854a, #3ddb85);
+  --warning: light-dark(#aa6300, #fcbd00);
+  --error: light-dark(#ba1a1a, #ffb4ab);
+
+  /* elevation */
+  --shadow-dialog: 0 24px 48px -12px rgba(27, 27, 30, 0.18), 0 0 0 1px rgba(27, 27, 30, 0.04);
+  --shadow-popover: 0 10px 24px -4px rgba(28, 28, 28, 0.1), 0 4px 8px -4px rgba(28, 28, 28, 0.06);
+
+  /* type; overlay.css loads Inter */
+  --font: Inter, system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --tracking: -0.006em;
+
+  /* motion */
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+}

@@ -14,10 +14,8 @@ test('the tree has folders first, numbers by value, and folders with nothing in 
 
 test('a search shows matches with their folders, and Enter takes the best one', () => {
   const nodes = model.build(PATHS);
-  const best = query => {
-    const rows = model.rows(nodes, query);
-    return rows[model.best(rows, query)]?.path;
-  };
+  const ranked = query => model.ranked(model.rows(nodes, query), query).map(row => row.path);
+  const best = query => ranked(query)[0];
   assert.deepEqual(names(model.rows(nodes, 'app')), ['src', '  lib', '    app.css', '  app.js']);
   assert.equal(best('app'), 'src/app.js');
   assert.equal(best('app.css'), 'src/lib/app.css');
@@ -25,6 +23,7 @@ test('a search shows matches with their folders, and Enter takes the best one', 
   assert.equal(best('lib/'), 'src/lib/app.css');
   assert.equal(best('*.js'), 'src/app.js');
   assert.equal(best('nothing'), undefined);
+  assert.deepEqual(ranked('app'), ['src/app.js', 'src/lib/app.css']);
 });
 
 test('what can be created', () => {
@@ -78,4 +77,31 @@ test('results of a full-text search stand under their files', () => {
   assert.deepEqual(names(rows), ['src', '  lib', '    util.js', '      x = 1', '      x()', 'a.txt', '  x']);
   assert.deepEqual(rows.map(row => row.count), [undefined, undefined, 2, undefined, undefined, 1, undefined]);
   assert.equal(rows[3].path, 'src/lib/util.js');
+  const folded = model.found([{ path: 'a.txt', matches: [match(4, 'x')] }, { path: 'b.txt', matches: [match(1, 'x')] }], file => file.path === 'a.txt');
+  assert.deepEqual(names(folded), ['a.txt', 'b.txt', '  x']);
+  assert.deepEqual([folded[0].open, folded[0].first.line, folded[1].open], [false, 4, true]);
+});
+
+test('a README becomes blocks: without badges, comments and links, and cut after some', () => {
+  const plain = parts => parts.map(({ text, style }) => (style ? style + ':' + text : text)).join('|');
+  const read = (text, most) => model.readme(text, most).blocks.map(({ type, parts, text, rows, depth, mark }) =>
+    [type, parts ? plain(parts) : text ?? rows.map(cells => cells.map(plain).join(' / ')).join('; '), ...(type === 'li' ? [depth, mark] : [])]);
+  assert.deepEqual(read('---\ntitle: x\n---\n<!-- a\nb -->\n[![ci](a.svg)](b) ![x][y]\n\n<h1 align="center">The <b>App</b></h1>\n\nSome *small* text\nin \`Vec<u8>\` and **bold \`code\`**, see [the docs](https://x/y_z).\n'), [
+    ['h1', 'The App'], ['p', 'Some |em:small| text in |code:Vec<u8>| and |strong:bold |code:code|, see the docs.'],
+  ]);
+  assert.deepEqual(read('Title\n=====\nText\n\n## Use it ##\n1. one\n   goes on\n2. two\n  - [x] done\n\nAfter\n***\n> [!NOTE]\n> mind\n> this\n\n[y]: https://x'), [
+    ['h1', 'Title'], ['p', 'Text'], ['h2', 'Use it'], ['li', 'one goes on', 0, '1.'], ['li', 'two', 0, '2.'], ['li', 'done', 1, '☑'], ['p', 'After'], ['quote', 'mind this'],
+  ]);
+  assert.deepEqual(read('Run:\n\n    cargo test\n\n    cargo run\n\n\`\`\`sh\n# not a title\n\`\`\`\n\n| a | b |\n|---|:-:|\n| \`x\` | snake_case_name |\n'), [
+    ['p', 'Run:'], ['code', 'cargo test\n\ncargo run'], ['code', '# not a title'], ['table', 'a / b; code:x / snake_case_name'],
+  ]);
+  assert.deepEqual(read('- one\n\n    more of it\n- two'), [['li', 'one', 0, '•'], ['p', 'more of it'], ['li', 'two', 0, '•']]);
+  const long = model.readme(Array.from({ length: 99 }, (_, i) => 'Part ' + i).join('\n\n'), 10);
+  assert.deepEqual([long.blocks.length, long.more], [10, true]);
+  assert.deepEqual(model.readme('![only a picture](x.png)'), { blocks: [], more: false });
+});
+
+test('a match is found again in its whole line', () => {
+  assert.deepEqual(model.place({ column: 8, spans: [[4, 5], [9, 12]] }, 14), [[8, 9], [13, 14]]);
+  assert.deepEqual(model.place({ column: 500, spans: [[4, 5]] }, 400), []);
 });

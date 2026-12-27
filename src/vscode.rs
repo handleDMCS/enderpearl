@@ -8,6 +8,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use crate::win::{plain, same_path};
+use crate::wsl;
 
 const EDITORS: &str = "memento/workbench.parts.editor";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -97,11 +98,13 @@ impl VsCode {
 
     // ------------------------------------------------------------- caches
 
-    /// The projects of VS Code's own "Open Recent" that are still there, the last one first.
+    /// The projects of VS Code's own "Open Recent" that are still there, the last one first. One in WSL
+    /// is taken at its word: looking would start it.
     pub fn recent(&self, limit: usize) -> Vec<PathBuf> {
         let list = self.global("history.recentlyOpenedPathsList").unwrap_or_default();
         let entries = list["entries"].as_array().cloned().unwrap_or_default();
-        let folders = entries.iter().filter_map(|e| from_uri(e["folderUri"].as_str()?)).filter(|p| p.is_dir());
+        let folders = entries.iter().filter_map(|e| from_uri(e["folderUri"].as_str()?));
+        let folders = folders.filter(|p| wsl::place(p).is_some() || p.is_dir());
         folders.take(limit).collect()
     }
 
@@ -253,11 +256,28 @@ fn tabs_of(state: &Value) -> Vec<Tab> {
     tabs
 }
 
-/// The path in a file: URI, as VS Code writes them: file:///f%3A/some%20folder.
+/// What the command line needs to open a folder.
+pub fn folder_args(folder: &Path) -> Vec<std::ffi::OsString> {
+    match wsl::place(folder) {
+        Some(place) => vec!["--folder-uri".into(), wsl::uri(&place).into()],
+        None => vec![folder.into()],
+    }
+}
+
+/// The path in a file: URI, as VS Code writes them: file:///f%3A/some%20folder. Or in one of its
+/// Remote extension, when that is in WSL: vscode-remote://wsl%2Bubuntu/home/me.
 pub fn from_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let mut bytes = Vec::with_capacity(rest.len());
-    let mut left = rest.as_bytes();
+    if let Some(rest) = uri.strip_prefix("file://") {
+        return from_uri_path(&decode(rest)?);
+    }
+    let rest = decode(uri.strip_prefix("vscode-remote://")?)?;
+    let (distro, path) = rest.strip_prefix("wsl+")?.split_once('/')?;
+    Some(wsl::windows(distro, &format!("/{path}")))
+}
+
+fn decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut left = text.as_bytes();
     while let [first, tail @ ..] = left {
         let hex = tail.get(..2).filter(|_| *first == b'%').and_then(|h| std::str::from_utf8(h).ok());
         if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
@@ -268,7 +288,7 @@ pub fn from_uri(uri: &str) -> Option<PathBuf> {
             left = tail;
         }
     }
-    from_uri_path(&String::from_utf8(bytes).ok()?)
+    String::from_utf8(bytes).ok()
 }
 
 /// "/f:/folder" is F:\folder. Without a drive it is a share: "server/share".
@@ -338,10 +358,12 @@ mod tests {
             ("file:///c%3A/T%C3%A0i%20li%E1%BB%87u/100%25", r"C:\Tài liệu\100%"),
             ("file:///f%3A/", r"F:\"),
             ("file://server/share/x", r"\\server\share\x"),
+            ("vscode-remote://wsl%2Bubuntu/home/me/a%20b", r"\\wsl.localhost\ubuntu\home\me\a b"),
         ] {
             assert_eq!(from_uri(uri).unwrap(), Path::new(path), "{uri}");
         }
         assert_eq!(from_uri("vscode-remote://wsl/home"), None);
+        assert_eq!(from_uri("vscode-remote://ssh-remote%2Bbox/home"), None);
     }
 
     #[test]

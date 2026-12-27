@@ -11,11 +11,13 @@ async function on(options, run) {
   const last = async name => (await view.evaluate(() => asked)).findLast(([asked]) => asked === name)?.[1];
   const count = async name => (await view.evaluate(() => asked)).filter(([asked]) => asked === name).length;
   const rows = side => view.locator(side + ' .file');
-  const row = (name, side = 'main') => rows(side).filter({ has: view.getByText(name, { exact: true }) }).first();
+  const row = (name, side = 'aside') => rows(side).filter({ has: view.getByText(name, { exact: true }) }).first();
   const names = side => rows(side).evaluateAll(list => list.map(line => line.querySelector('span').textContent));
+  const found = () => view.locator('.completions .choice').evaluateAll(list => list.map(line => [...line.querySelectorAll('span:not(.tag)')].map(part => part.textContent).join(' ')));
   const key = (...keys) => keys.reduce((before, key) => before.then(() => view.keyboard.press(key)), Promise.resolve());
   // Draws a rectangle from beside one row to the middle of another.
-  async function marquee(from, to, side = 'main') {
+  async function marquee(from, to, side = 'aside') {
+    await view.waitForTimeout(60); // the rows are drawn anew when the selections come under them
     const [a, b] = [await row(from, side).boundingBox(), await row(to, side).boundingBox()];
     await view.mouse.move(a.x - 6, a.y + 8);
     await view.mouse.down();
@@ -23,7 +25,7 @@ async function on(options, run) {
     await view.mouse.up();
   }
   try {
-    await run({ ...p, last, count, row, rows, names, key, marquee, text: selector => view.locator(selector).innerText(), pause: ms => view.waitForTimeout(ms) });
+    await run({ ...p, last, count, row, rows, names, found, key, marquee, text: selector => view.locator(selector).innerText(), pause: ms => view.waitForTimeout(ms) });
     assert.deepEqual(p.errors.map(String), []);
   } finally { await p.close(); }
 }
@@ -44,22 +46,22 @@ test('a click opens and stays, a double click and Enter open and leave', () => o
 
 test('Tab completes a path, and Ctrl+Z takes the completion back', () => on({}, async ({ view, key }) => {
   const field = view.locator('.filter input');
-  await view.keyboard.type('ui/sk');
+  await view.keyboard.type('ui/ki');
   await key('Tab');
-  assert.equal(await field.inputValue(), 'ui/skin/');
+  assert.equal(await field.inputValue(), 'ui/kit/');
   await key('Tab', 'ArrowDown', 'Enter');
-  assert.equal(await field.inputValue(), 'ui/skin/theme.css');
+  assert.equal(await field.inputValue(), 'ui/kit/theme.css');
   await key('Control+z');
-  assert.equal(await field.inputValue(), 'ui/skin/');
+  assert.equal(await field.inputValue(), 'ui/kit/');
 }));
 
 test('the marquee selects, Enter opens all of it, and Ctrl+Z undoes one selection', () => on({}, async ({ marquee, text, key, last, view, row }) => {
   await marquee('http.rs', 'README.md');
-  assert.equal(await text('.undo footer > span:first-child'), '3 files selected');
+  assert.equal(await text('aside .count'), '3 files selected');
   await marquee('core.rs', 'main.rs');
   assert.equal(await view.locator('.undo-event').count(), 2);
   await key('Control+z');
-  assert.equal(await text('.undo footer > span:first-child'), '3 files selected');
+  assert.equal(await text('aside .count'), '3 files selected');
   await row('.gitignore').click({ modifiers: ['Control'] });
   await key('Enter');
   assert.deepEqual((await last('open')).files.map(file => file.path), ['.gitignore', 'src/net/README.md', 'src/net/http.rs', 'src/net/pipe.rs']);
@@ -97,12 +99,12 @@ test('many files are not opened without asking', () => on({}, async ({ row, key,
 test('a new file is named in the search field', () => on({}, async ({ view, key, last, row, names }) => {
   await row('http.rs').hover();
   await view.keyboard.type('src/new/mod.rs');
-  assert.deepEqual(await names('main'), ['New file src/new/mod.rs']);
+  assert.deepEqual(await names('aside'), ['New file src/new/mod.rs']);
   await key('Control+Enter');
   assert.deepEqual(await last('create'), { path: 'src/new/mod.rs', directory: false, open: true, leave: false });
   await key('Control+n');
   await view.keyboard.type('notes/');
-  assert.equal((await names('main'))[0], 'New folder notes');
+  assert.equal((await names('aside'))[0], 'New folder notes');
   await key('Enter');
   assert.deepEqual(await last('create'), { path: 'notes', directory: true, open: false, leave: false });
   await key('Control+n', 'Escape');
@@ -110,14 +112,15 @@ test('a new file is named in the search field', () => on({}, async ({ view, key,
 }));
 
 test('full-text search: a line opens at its place, and results of an older search are dropped', () => on({}, async ({ view, key, last, names, pause, text }) => {
-  await key('Control+Shift+F');
+  await key('Control+f');
   await view.keyboard.type('pipe');
   await pause(250);
   const { serial, ...query } = await last('search');
   assert.deepEqual(query, { query: 'pipe', case: false, word: false, regex: false });
-  assert.deepEqual(await names('main'), ['docs', 'guide.md', '3', 'src', 'main.rs', '12', '40']);
+  assert.deepEqual(await names('aside'), ['docs', 'guide.md', 'src', 'main.rs'], 'the lines are in the list only');
+  assert.deepEqual(await view.locator('aside .file .tag').allTextContents(), ['1', '2']);
   await view.evaluate(() => ender.emit('hits', { ...hits(1, 'an older one'), done: true }));
-  assert.equal(await text('.undo footer > span:first-child'), '3 results in 2 files');
+  assert.equal(await text('aside .count'), '3 results in 2 files');
   // A file that comes late and stands first takes the cursor, but not once the user has moved it.
   const late = path => view.evaluate(path => ender.emit('hits', { ...hits(asked.findLast(([name]) => name === 'search')[1].serial, 'pipe'), files: [{ path, matches: [{ line: 7, column: 0, end: 4, text: 'pipe', spans: [[0, 4]] }] }] }), path);
   await late('data/part1.json');
@@ -130,6 +133,39 @@ test('full-text search: a line opens at its place, and results of an older searc
   await view.getByTitle('Match case').click();
   await pause(250);
   assert.equal((await last('search')).case, true);
+}));
+
+test('the matches in a file fold, and many of them are folded at the start', () => on({}, async ({ view, key, last, pause, found, names, rows }) => {
+  await view.evaluate(() => {
+    const match = line => ({ line, column: 2, end: 6, text: 'a pipe', spans: [[2, 6]] });
+    window.hits = serial => ({ serial, done: true, files: [
+      { path: 'src/core.rs', matches: Array.from({ length: 11 }, (_, i) => match(i + 1)) }, { path: 'src/main.rs', matches: [match(12), match(40)] },
+    ] });
+  });
+  await key('Control+f');
+  await view.keyboard.type('pipe');
+  await pause(250);
+  const folded = ['src/core.rs', 'src/main.rs', '12 a pipe', '40 a pipe'];
+  assert.deepEqual(await found(), folded);
+  assert.deepEqual(await names('aside'), ['src', 'core.rs', 'main.rs']);
+  await key('Control+Enter');
+  assert.deepEqual(await last('open'), { files: [{ path: 'src/core.rs', line: 1, column: 2, end: 6 }], leave: false }, 'the first match');
+  // ← and → belong to the text until ↑ or ↓ has gone to a row.
+  await key('ArrowLeft', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowLeft');
+  assert.deepEqual(await found(), ['src/core.rs', 'src/main.rs']);
+  await key('ArrowRight', 'ArrowRight', 'ArrowDown', 'Control+Enter');
+  assert.equal((await last('open')).files[0].line, 40);
+  assert.equal(await view.locator('aside .cursor').getAttribute('title'), 'src/main.rs', 'the tree shows the file of the line');
+  // With the mouse: left of the icon it folds, elsewhere it opens.
+  await view.locator('.completions .choice svg').first().click();
+  assert.equal((await found()).length, 15);
+  // In the tree a click anywhere on a file opens it, at its first match.
+  await rows('aside').nth(2).locator('svg').first().click();
+  assert.deepEqual((await last('open')).files, [{ path: 'src/main.rs', line: 12, column: 2, end: 6 }]);
+  assert.deepEqual(await names('aside'), ['src', 'core.rs', 'main.rs']);
+  await view.keyboard.type('s');
+  await pause(250);
+  assert.deepEqual(await found(), folded, 'another search starts anew');
 }));
 
 test('the open tabs: go to one, close one, close several, and Ctrl+Z opens them again', () => on({}, async ({ view, row, names, last, key, marquee, open, state }) => {
@@ -151,11 +187,264 @@ test('the open tabs: go to one, close one, close several, and Ctrl+Z opens them 
   assert.deepEqual(await last('close'), { tabs: [state.tabs[0].id] });
 }));
 
-test('Shift+Tab goes to the tabs and back, and typing there searches', () => on({}, async ({ view, key, last, state }) => {
+test('Shift+Tab goes to the tabs, to the repository and back, and typing there searches', () => on({}, async ({ view, key, last, state }) => {
+  const field = view.locator('.filter input');
   await key('Shift+Tab', 'Enter');
   assert.deepEqual(await last('focus'), { tab: state.tabs[0].id, leave: true });
   await view.keyboard.type('core');
-  assert.equal(await view.locator('.filter input').inputValue(), 'core');
+  assert.equal(await field.inputValue(), 'core');
+  await key('Shift+Tab', 'Shift+Tab');
+  assert.equal(await view.evaluate(() => !!document.activeElement.closest('aside')), true);
+  await view.keyboard.type('.rs');
+  assert.equal(await field.inputValue(), 'core.rs');
+  await key('Shift+Tab', 'Shift+Tab', 'Shift+Tab');
+  assert.equal(await at(view), 'SEARCH');
+}));
+
+test('the first card stays in the middle of the screen, the repository beside it', async () => {
+  for (const width of [1920, 1440, 1200]) {
+    await on({ width }, async ({ view }) => {
+      const [main, side] = [await view.locator('main').boundingBox(), await view.locator('aside').boundingBox()];
+      assert.ok(Math.abs(main.x + main.width / 2 - width / 2) < 1, 'in the middle at ' + width);
+      assert.ok(side.x > main.x + main.width && side.x + side.width <= width, 'beside it at ' + width);
+      assert.equal(Math.round(side.y), Math.round(main.y));
+    });
+  }
+  // Too narrow for that, both still fit.
+  await on({ width: 900 }, async ({ view }) => {
+    const [main, side] = [await view.locator('main').boundingBox(), await view.locator('aside').boundingBox()];
+    assert.ok(main.x >= 0 && side.x > main.x + main.width && side.x + side.width <= 900 && side.width > 400);
+    assert.equal(await view.locator('section').isVisible(), false, 'there is no room for the preview');
+  });
+  await on({ state: { project: null, tabs: [] } }, async ({ view, text }) => {
+    assert.equal(await view.locator('aside').isVisible(), false);
+    assert.match(await text('nav'), /Pick a project/);
+  });
+});
+
+test('the matches are listed under the search, the best first, while the cursor is there', () => on({}, async ({ view, key, last, found, names, row }) => {
+  assert.deepEqual(await found(), []);
+  await view.keyboard.type('core');
+  assert.deepEqual(await found(), ['src/core.rs', 'ui/kit/core.js']);
+  assert.deepEqual(await names('aside'), ['src', 'core.rs', 'ui', 'kit', 'core.js'], 'the same ones as a tree');
+  await key('ArrowDown');
+  assert.equal(await view.locator('aside .cursor').getAttribute('title'), 'ui/kit/core.js', 'the tree follows');
+  await key('Control+Enter');
+  assert.deepEqual(await last('open'), { files: [{ path: 'ui/kit/core.js' }], leave: false });
+  await view.locator('.completions .choice').first().click();
+  assert.deepEqual(await last('open'), { files: [{ path: 'src/core.rs' }], leave: false });
+  await row('core.rs').click();
+  assert.equal(await view.locator('.completions').isVisible(), false, 'it does not cover the tabs');
+}));
+
+test('↓ in the empty search goes to the open tabs, and ↑ back', () => on({}, async ({ view, key, last, state }) => {
+  await key('ArrowDown', 'ArrowDown', 'ArrowDown', 'Control+Enter');
+  assert.deepEqual(await last('focus'), { tab: state.tabs[1].id, leave: false });
+  await key('ArrowUp', 'ArrowUp');
+  assert.equal(await at(view), 'DIV');
+  await key('ArrowUp');
+  assert.equal(await at(view), 'SEARCH');
+}));
+
+test('Enter and Tab open what is selected in the repository, and close what is selected in the tabs', () => on({}, async ({ view, marquee, key, last, count, state, row }) => {
+  const ids = (...list) => list.map(i => state.tabs[i].id).sort();
+  const closed = async () => (await last('close')).tabs.sort();
+  await marquee('core.rs', 'main.rs');
+  await key('Tab');
+  assert.deepEqual(await last('open'), { files: [{ path: 'src/core.rs' }, { path: 'src/main.rs' }], leave: false });
+  await marquee('core.rs', 'main.rs');
+  await key('Enter');
+  assert.equal((await last('open')).leave, true);
+  assert.equal(await count('open'), 2);
+
+  await marquee('pipe.rs', 'main.rs', 'nav');
+  await key('Tab');
+  assert.deepEqual(await closed(), ids(0, 1));
+  await marquee('main.rs', 'README.md', 'nav');
+  await key('Enter');
+  assert.deepEqual(await closed(), ids(0, 2));
+  assert.equal(await count('close'), 2);
+  assert.equal(await count('focus'), 0);
+
+  // Ctrl+Z takes back the last one of several, and Enter opens the rest.
+  await marquee('core.rs', 'core.rs');
+  await marquee('main.rs', 'main.rs');
+  await key('Control+z', 'Enter');
+  assert.deepEqual((await last('open')).files, [{ path: 'src/core.rs' }]);
+  assert.equal(await count('close'), 2);
+  await marquee('core.rs', 'core.rs');
+  // In the search they jump and complete, whatever is selected.
+  await view.keyboard.type('http');
+  assert.equal(await view.locator('aside [aria-selected=true]').count(), 0, 'src is not lit up for a file that the search hides');
+  await key('Enter');
+  assert.deepEqual((await last('open')).files, [{ path: 'src/net/http.rs' }]);
+  assert.equal(await view.locator('aside .count').innerText(), '1 file selected');
+}));
+
+test('only one of the two trees has a selection: beginning one ends the other', () => on({}, async ({ view, marquee, row, key, count }) => {
+  const selected = side => view.locator(side + ' [aria-selected=true]');
+  const colour = side => selected(side).first().evaluate(node => getComputedStyle(node).color);
+  await marquee('pipe.rs', 'main.rs', 'nav');
+  const red = await colour('nav');
+  // It ends as soon as the new rectangle covers something, not when the mouse lets go.
+  const [from, to] = [await row('core.rs').boundingBox(), await row('main.rs').boundingBox()];
+  await view.mouse.move(from.x - 6, from.y + 8);
+  await view.mouse.down();
+  await view.mouse.move(to.x + 160, to.y + 12, { steps: 4 });
+  assert.deepEqual([await selected('nav').count(), await selected('aside').count() > 0], [0, true]);
+  await view.mouse.up();
+  assert.notEqual(await colour('aside'), red);
+  await row('README.md', 'nav').click({ modifiers: ['Control'] });
+  assert.deepEqual([await selected('nav').count(), await selected('aside').count()], [1, 0], 'without the marquee too');
+  assert.equal(await view.locator('.undo-event').count(), 0);
+  await row('core.rs').click();
+  assert.equal(await selected('nav').count(), 1, 'a plain click selects nothing');
+  assert.equal(await count('close'), 0);
+}));
+
+// The list of keys at the bottom of a panel or a card, as { key: what it does }.
+const told = async (view, host = 'main') => {
+  await view.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); // it follows with the next picture
+  return view.locator(host + ' .ui-keys li').evaluateAll(list => Object.fromEntries(list.map(line => {
+    const keys = [...line.querySelectorAll('kbd')].map(key => key.textContent);
+    return [keys.join(' '), line.textContent.slice(keys.join('').length)];
+  })));
+};
+
+test('the panel with the keyboard lists its keys, and the other one how to come there', () => on({}, async ({ view, key, row }) => {
+  assert.deepEqual(await told(view), { Tab: 'recent projects', '↓': 'open tabs', 'Ctrl+F': 'search in files', 'Ctrl+N': 'new file or folder', Esc: 'close enderpearl' });
+  assert.deepEqual(await told(view, 'aside'), { 'Shift+Tab': 'press twice to focus repository' });
+  await view.keyboard.type('r');
+  assert.deepEqual(await told(view), {
+    Enter: 'open', 'Ctrl+Enter': 'open & stay', '↑ ↓': 'navigate', Tab: 'complete path', 'Ctrl+F': 'search in files', Esc: 'clear search',
+  });
+  await key('Control+a');
+  await view.keyboard.type('docs/new.md');
+  assert.equal((await told(view)).Enter, 'create & open');
+  await key('Escape', 'Tab');
+  assert.deepEqual(await told(view), { Enter: 'focus window', '↑ ↓': 'navigate', 'Shift+Del': 'remove from list', Tab: 'back to search', Esc: 'back to search' });
+  await key('ArrowDown');
+  assert.deepEqual(Object.keys(await told(view)), ['Enter', '↑ ↓', 'Shift+Del', 'Esc'], 'Tab goes back only when nothing was done');
+  await key('Escape', 'Shift+Tab');
+  assert.deepEqual(await told(view), { Enter: 'switch to tab', 'Ctrl+Enter': 'show & stay', Space: 'select tab', Del: 'close tab', Esc: 'back to search' });
+  assert.deepEqual(await told(view, 'aside'), { 'Shift+Tab': 'focus repository' });
+  await key('Home');
+  assert.equal((await told(view)).Enter, 'collapse');
+  await row('core.rs').click();
+  assert.deepEqual(await told(view), { 'Shift+Tab': 'focus search' });
+  assert.deepEqual(await told(view, 'aside'), {
+    Enter: 'open', 'Ctrl+Enter': 'open & stay', Space: 'select', Del: 'move to Recycle Bin', 'Ctrl+N': 'new file or folder', Esc: 'back to search',
+  });
+}));
+
+test('with a selection the list tells what it is for, also while the marquee is drawn', () => on({}, async ({ view, marquee, row, key, state }) => {
+  const count = side => view.locator(side + ' .count').textContent();
+  const place = () => view.locator('aside > .ui-keys').boundingBox().then(box => box.y);
+  const before = await place();
+  const [from, to] = [await row('http.rs').boundingBox(), await row('core.rs').boundingBox()];
+  await view.mouse.move(from.x - 6, from.y + 8);
+  await view.mouse.down();
+  await view.mouse.move(from.x + 160, from.y + 12, { steps: 3 });
+  assert.equal(await count('aside'), '1 file selected');
+  assert.deepEqual(await told(view, 'aside'), { Enter: 'open selected', Tab: 'open & stay', Esc: 'cancel drag' });
+  assert.equal(await view.locator('.undo').isVisible(), false, 'the tree keeps its height until the mouse lets go');
+  await view.mouse.move(to.x + 160, to.y + 12, { steps: 3 });
+  assert.match(await count('aside'), /^[2-9] files selected$/);
+  await view.mouse.up();
+  const blue = { Enter: 'open selected', Tab: 'open & stay', Del: 'move to Recycle Bin', 'Ctrl+Z': 'undo selection', 'Shift+↑ ↓': 'select more', Esc: 'clear selection' };
+  assert.deepEqual(await told(view, 'aside'), blue);
+  assert.equal(await place(), before, 'nothing moves');
+  await key('Delete');
+  assert.deepEqual(await told(view, 'aside'), { Enter: 'Delete', Esc: 'cancel' });
+  await key('Escape', 'Escape');
+  await row('data').click({ modifiers: ['Control'] });
+  assert.equal(await count('aside'), '40 files selected · asks first');
+  // In the search the keys are for the search, but Esc still ends the selection.
+  await view.locator('.filter input').focus();
+  assert.deepEqual([(await told(view)).Tab, (await told(view)).Esc], ['recent projects', 'clear selection']);
+  await key('Escape');
+  await row('empty').click({ modifiers: ['Control'] });
+  assert.equal((await told(view, 'aside')).Enter, 'expand', 'a folder alone is not opened');
+
+  await marquee('pipe.rs', 'main.rs', 'nav');
+  assert.equal(await count('nav'), '2 selected · VS Code asks to save');
+  assert.deepEqual(await told(view), { 'Enter Tab': 'close 2 tabs', 'Ctrl+Z': 'undo selection', 'Shift+↑ ↓': 'select more', Esc: 'clear selection' });
+  // Without the helper no tab can be closed, and VS Code comes to the front with what it opens.
+  await view.evaluate(state => ender.emit('open', { ...state, code: 'cached' }), state);
+  await marquee('README.md', 'README.md', 'nav');
+  assert.equal(await count('nav'), '1 selected · not connected');
+  assert.equal('Enter Tab' in await told(view), false);
+  await marquee('core.rs', 'core.rs');
+  assert.equal((await told(view, 'aside'))['Enter Tab'], 'open selected');
+}));
+
+test('a card lists its own keys, and the panels behind it none', () => on({}, async ({ view, key, row }) => {
+  await key('ArrowUp', 'ArrowDown', 'Enter');
+  assert.deepEqual(await told(view, '.ui-switch'), { Enter: 'Switch', '↑ ↓': 'navigate', Esc: 'close' });
+  assert.deepEqual([await told(view), await told(view, 'aside')], [{}, {}]);
+  await view.waitForTimeout(350); // the card has come in
+  const place = () => view.locator('.ui-switch .card').boundingBox();
+  const before = await place();
+  await key('ArrowDown');
+  assert.deepEqual(await told(view, '.ui-switch'), { Space: 'uncheck', Enter: 'Switch', '→': 'edit command', '↑ ↓': 'navigate', Esc: 'close' });
+  assert.deepEqual(await place(), before, 'a longer list does not move the card: a click would miss');
+  await key('Space');
+  assert.equal((await told(view, '.ui-switch')).Space, 'check');
+  await key('ArrowRight');
+  assert.deepEqual(await told(view, '.ui-switch'), { Enter: 'save', 'Shift+Enter': 'new line', Esc: 'save & back' });
+  await key('Escape', 'Escape');
+  assert.equal((await told(view)).Esc, 'close enderpearl');
+  await row('data').click({ modifiers: ['Control'] });
+  await key('Enter');
+  assert.deepEqual(await told(view, '.ui-choice'), { Enter: 'Cancel', '← →': 'choose option', Esc: 'cancel' });
+}));
+
+test('Tab in the empty search goes to the projects, and back when nothing was done there', () => on({}, async ({ view, key, count }) => {
+  const field = view.locator('.filter input');
+  await key('Tab');
+  assert.equal(await at(view), 'google_demo', 'the previous project is lit, as with ↑');
+  await key('Tab');
+  assert.equal(await at(view), 'SEARCH');
+  await key('Tab', 'Tab', 'Tab');
+  assert.equal(await at(view), 'google_demo', 'again and again');
+  // Whatever is done there ends it: Tab goes on, as anywhere else.
+  await key('ArrowDown', 'Tab');
+  assert.notEqual(await at(view), 'SEARCH');
+  await key('Escape');
+  await field.focus();
+  await key('Tab', 'w', 'Backspace', 'Tab');
+  assert.notEqual(await at(view), 'SEARCH', 'also when the text is gone again');
+  await field.focus();
+  // ↑ came another way, so Tab does not go back.
+  await key('ArrowUp', 'Tab');
+  assert.notEqual(await at(view), 'SEARCH');
+  await field.focus();
+  // Held down it does not flicker between the two.
+  await view.keyboard.down('Tab');
+  for (let i = 0; i < 4; i++) await view.keyboard.down('Tab');
+  await view.keyboard.up('Tab');
+  assert.equal(await at(view), 'google_demo');
+  await key('Tab', 'Control+f', 'Tab');
+  assert.equal(await at(view), 'google_demo', 'from the search in files too');
+  await key('Tab', 'Control+p');
+  await view.keyboard.type('ui/ki');
+  await key('Tab');
+  assert.equal(await field.inputValue(), 'ui/kit/', 'with text in the search it completes');
+  assert.equal(await count('switch'), 0);
+}));
+
+test('once Ctrl+Z has emptied the selection, Enter and Tab do what they always do', () => on({}, async ({ view, row, marquee, key, last, count, state }) => {
+  await marquee('core.rs', 'main.rs');
+  await key('Control+z', 'Tab');
+  assert.equal(await count('open'), 0);
+  assert.equal(await view.evaluate(() => !!document.activeElement.closest('aside .files')), false, 'Tab went on');
+  await marquee('main.rs', 'main.rs', 'nav');
+  await key('Control+z', 'Tab');
+  await row('main.rs', 'nav').click();
+  await marquee('main.rs', 'main.rs', 'nav');
+  await key('Control+z', 'Enter');
+  assert.deepEqual(await last('focus'), { tab: state.tabs[0].id, leave: true });
+  assert.equal(await count('close'), 0);
 }));
 
 test('a switch asks once, keeps the answers, and says what ends', () => on({}, async ({ view, key, last, count, text }) => {
@@ -174,12 +463,18 @@ test('a switch asks once, keeps the answers, and says what ends', () => on({}, a
   ]);
   assert.equal(saved.newWindow, true);
   assert.equal(await count('switch'), 0);
+  await view.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', 'pasted');
+    document.querySelector('.ui-switch .go').dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true }));
+  });
+  assert.equal(await view.locator('.filter input').inputValue(), '', 'what is pasted on the card does not reach the search');
   await view.getByRole('button', { name: 'Switch', exact: true }).click();
   assert.deepEqual(await last('switch'), { path: 'F:\\excalidraw' });
 }));
 
 test('a command is folded away under its label, and can be edited as soon as it shows', () => on({}, async ({ view, key, last, count, text }) => {
-  const agent = name => view.locator('.ui-switch .agent').filter({ has: view.getByRole('button', { name, exact: true }) });
+  const agent = name => view.locator('.ui-switch .item').filter({ has: view.getByRole('button', { name, exact: true }) });
   const command = name => agent(name).locator('.command');
   const label = name => agent(name).locator('.name');
   await key('ArrowUp', 'ArrowDown', 'Enter');
@@ -211,7 +506,7 @@ test('a command is folded away under its label, and can be edited as soon as it 
   // A command that was added and left empty is gone, and nothing is saved.
   await view.getByText('Add a command').click();
   await key('Escape');
-  assert.equal(await view.locator('.ui-switch .agent').count(), 3);
+  assert.equal(await view.locator('.ui-switch .item').count(), 3);
   assert.equal(await count('settings'), 1);
   // Typing without Enter counts as well: here enderpearl closes meanwhile.
   await label('claude').click();
@@ -283,11 +578,13 @@ test('the picker with the mouse: it unfolds under it, and a click takes a projec
 
 test('↑ in the search goes to the projects, after the rows above the cursor', () => on({}, async ({ view, key }) => {
   assert.equal(await view.locator('.history input').getAttribute('placeholder'), 'beacon');
+  assert.equal(await view.locator('.history kbd').count(), 0, 'the key is not written on the card');
   await key('ArrowUp');
   assert.equal(await at(view), 'google_demo', 'the previous project');
   await key('Escape');
   assert.equal(await at(view), 'SEARCH');
-  await key('ArrowDown', 'ArrowDown', 'ArrowUp');
+  await view.keyboard.type('part');
+  await key('ArrowDown', 'ArrowDown', 'ArrowUp', 'ArrowUp');
   assert.equal(await at(view), 'SEARCH', 'back on the first row');
   await key('ArrowUp');
   assert.equal(await at(view), 'google_demo');
@@ -299,7 +596,373 @@ test('↑ in the search goes to the projects, after the rows above the cursor', 
 
 test('a project that is open in another window is gone to without a question', () => on({}, async ({ key, last }) => {
   await key('ArrowUp', 'Enter');
-  assert.deepEqual(await last('switch'), { path: 'F:\\google_demo' });
+  assert.deepEqual(await last('switch'), { path: 'F:\\google_demo', focusOnly: true });
+}));
+
+test('a live window wins over a late cache read, including in the project search and switch card', () => on({}, async ({ view, key, text, state, count }) => {
+  await key('ArrowUp');
+  await view.keyboard.type('google_demo');
+  await view.evaluate(() => {
+    ender.emit('state', { revision: 3, openFolders: ['f:\\beacon'], tabs: [], terminals: [] });
+    ender.emit('state', { revision: 2, code: 'cached', openFolders: ['f:\\google_demo'] });
+  });
+  assert.equal(await text('.history .state'), 'VS Code');
+  await key('Enter');
+  assert.equal(await count('switch'), 0);
+  const warning = view.locator('.ui-switch .warn');
+  assert.equal(await warning.isVisible(), false);
+  await view.evaluate(tabs => ender.emit('state', { revision: 4, tabs, terminals: ['build'] }), state.tabs);
+  assert.match(await warning.innerText(), /build.*unsaved changes/s);
+  await key('Escape', 'ArrowUp');
+  await view.evaluate(() => ender.emit('state', { revision: 5, openFolders: ['f:\\GOOGLE_DEMO'] }));
+  await key('Enter');
+  assert.equal(await count('switch'), 1);
+}));
+
+test('a save refreshes the preview and active search without reading the tree again', () => on({}, async ({ view, key, count }) => {
+  const before = await count('tree');
+  await view.evaluate(() => {
+    answers.about = () => ({ readme: '# Saved' });
+    ender.emit('files', { root: 'F:\\beacon', tree: false, paths: ['README.md'] });
+  });
+  await view.getByText('Saved', { exact: true }).waitFor();
+  await key('Control+f');
+  await view.keyboard.type('pipe');
+  await view.waitForFunction(() => document.querySelector('aside .count').textContent === '3 results in 2 files');
+  await view.evaluate(() => {
+    window.hits = serial => ({ serial, done: true, files: [] });
+    ender.emit('files', { root: 'F:\\beacon', tree: false, paths: ['src/main.rs'] });
+  });
+  await view.waitForFunction(() => document.querySelector('aside .count').textContent === '0 results in 0 files');
+  assert.equal(await count('tree'), before);
+  assert.equal(await view.locator('.filter input').inputValue(), 'pipe');
+  await key('Control+p');
+  await view.evaluate(() => ender.emit('files', { root: 'F:\\other', tree: true, paths: [] }));
+  assert.equal(await count('tree'), before);
+}));
+
+test('switching the workspace drops the old listing, selection and pending search', () => on({}, async ({ view, key, row, names, count }) => {
+  await row('main.rs').click({ modifiers: ['Control'] });
+  await key('Control+f');
+  await view.evaluate(() => {
+    answers.search = () => true;
+    answers.tree = () => ({ root: 'next', stamp: 's2', files: ['new.txt'], folders: [] });
+  });
+  await view.keyboard.type('pipe');
+  await view.waitForFunction(() => asked.some(([name, args]) => name === 'search' && args.query));
+  await view.evaluate(() => {
+    const serial = asked.findLast(([name]) => name === 'search')[1].serial;
+    ender.emit('state', { project: { path: 'F:\\next', name: 'next' }, tabs: [] });
+    ender.emit('hits', hits(serial, 'pipe'));
+  });
+  assert.deepEqual(await names('aside'), ['new.txt']);
+  assert.equal(await view.locator('.undo').isVisible(), false);
+  assert.equal(await view.locator('.filter input').inputValue(), '');
+  assert.equal(await count('open'), 0);
+}));
+
+test('a tab selected under Elsewhere keeps its identity when another tab closes', () => on({}, async ({ view, row, key, last, state }) => {
+  const others = ['one', 'two', 'three'].map(label => ({ ...state.tabs[3], id: 'tab:' + label, label }));
+  await view.evaluate(tabs => ender.emit('state', { tabs }), others);
+  await row('two', 'nav').click({ modifiers: ['Control'] });
+  await view.evaluate(tabs => ender.emit('state', { tabs }), others.slice(1));
+  await key('Enter');
+  assert.deepEqual(await last('close'), { tabs: ['tab:two'] });
+}));
+
+test('a failed removal stays in recent projects and a switch waits for the last setting', () => on({}, async ({ view, key, count, last }) => {
+  await view.evaluate(() => {
+    answers.forget = () => { throw Error('Still open'); };
+    answers.settings = () => new Promise(resolve => { window.kept = resolve; });
+  });
+  await key('ArrowUp', 'ArrowDown', 'Shift+Delete');
+  assert.ok((await listed(view)).includes('excalidraw'));
+  await key('Escape', 'ArrowUp', 'ArrowDown', 'Enter');
+  const tick = view.locator('.ui-switch .row input').last();
+  await tick.check();
+  await tick.uncheck();
+  await key('Enter');
+  assert.equal(await count('switch'), 0);
+  assert.equal(await count('settings'), 1);
+  await view.evaluate(() => kept(true));
+  assert.equal((await last('settings')).newWindow, false);
+  assert.equal(await count('switch'), 0);
+  await view.evaluate(() => kept(true));
+  assert.equal(await count('switch'), 1);
+}));
+
+test('no git is searched until it is ticked, and the ticks are kept', () => on({}, async ({ view, key, last, count, text }) => {
+  const card = view.locator('.ui-gits .card');
+  await key('ArrowUp');
+  await view.keyboard.type('wiz');
+  assert.deepEqual(await last('projects'), { scan: 'due' });
+  await key('Escape');
+  await view.locator('.history').getByRole('button', { name: /Which gits/ }).click();
+  assert.deepEqual(await last('projects'), { scan: '' }, 'to look at the list starts nothing');
+  const ticks = card.locator('input[type=checkbox]');
+  assert.deepEqual(await ticks.evaluateAll(list => list.map(box => box.checked)), [false, false]);
+  assert.match(await card.innerText(), /WSL\s+A scan starts WSL, which takes memory/);
+  assert.equal(await card.getByText('Scan now').isDisabled(), true);
+  assert.equal(await count('settings'), 0);
+
+  await view.evaluate(() => { scans.git = { count: 3, busy: true }; });
+  await card.getByLabel('Search Windows').check();
+  assert.deepEqual((await last('settings')).git, [{ name: 'Windows', command: 'git', on: true }, { name: 'WSL', command: 'wsl git', on: false }]);
+  assert.deepEqual(await last('projects'), { scan: 'due' });
+  assert.match(await card.innerText(), /Windows\s+Scanning… 3 repositories/);
+  // The scan tells of what it finds, and at its end.
+  await view.evaluate(async () => { scans.git = { count: 27, scanned: true }; ender.emit('projects', await answers.projects()); });
+  assert.match(await card.innerText(), /Windows\s+27 repositories/);
+  await card.getByText('Scan now').click();
+  assert.deepEqual(await last('projects'), { scan: 'all' });
+
+  // Another git. It is not ticked either.
+  await card.getByText('Add a git').click();
+  await view.keyboard.type('wsl -d Debian git');
+  await key('Enter');
+  assert.deepEqual((await last('settings')).git[2], { name: 'wsl -d Debian git', command: 'wsl -d Debian git', on: false });
+  await view.evaluate(async () => { scans['wsl git'] = { error: 'wsl did not start' }; });
+  await card.getByLabel('Search WSL', { exact: true }).check();
+  assert.match(await card.innerText(), /WSL\s+wsl did not start/);
+  await key('Escape');
+  assert.equal(await card.isVisible(), false);
+  assert.equal(await count('leave'), 0);
+  assert.equal(await at(view), 'SEARCH');
+}));
+
+test('the repositories that git finds come into the project search while it runs', () => on({}, async ({ view, key, last, count }) => {
+  await view.evaluate(() => {
+    const { projects } = answers;
+    window.more = [];
+    scans.git = { busy: true, on: true };
+    answers.projects = () => ({ ...projects(), list: [...projects().list, ...more] });
+  });
+  await key('ArrowUp');
+  await view.keyboard.type('pawn');
+  assert.match(await view.locator('.history .recents').innerText(), /No matching projects[^]*Looking for repositories/);
+  await view.evaluate(() => {
+    more.push({ path: '\\\\wsl.localhost\\Ubuntu\\home\\me\\pawnarchy', name: 'pawnarchy', open: false, found: true });
+    scans.git = { count: 1, scanned: true, on: true };
+    ender.emit('projects', answers.projects());
+  });
+  assert.deepEqual(await listed(view), ['pawnarchy', 'Open folder…']);
+  assert.doesNotMatch(await view.locator('.history .recents').innerText(), /Looking/);
+  await key('Shift+Delete');
+  assert.equal(await count('forget'), 0, 'VS Code has no such entry');
+  await key('Enter', 'Enter');
+  assert.deepEqual(await last('switch'), { path: '\\\\wsl.localhost\\Ubuntu\\home\\me\\pawnarchy' });
+}));
+
+test('news of a scan that overtakes the answer to the search is not lost', () => on({}, async ({ view, key, pause }) => {
+  await view.evaluate(() => {
+    const { projects } = answers;
+    answers.projects = async () => {
+      const old = projects();
+      ender.emit('projects', { list: [...old.list, { path: 'D:\\new\\pawn', name: 'pawn', found: true }], git: old.git });
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return old;
+    };
+  });
+  await key('ArrowUp');
+  await view.keyboard.type('pawn');
+  await pause(120);
+  assert.deepEqual(await listed(view), ['pawn', 'Open folder…']);
+}));
+
+test('a new project is asked about git init, after the switch card', () => on({}, async ({ view, key, last, count, text }) => {
+  await view.evaluate(() => { answers.fresh = () => true; });
+  const pick = async () => {
+    await view.waitForFunction(() => document.activeElement.closest('.filter')); // the card before has closed
+    await key('ArrowUp', 'ArrowDown', 'Enter', 'Enter');
+    await view.locator('.ui-choice').waitFor();
+  };
+  await pick();
+  assert.match(await text('.ui-choice'), /Start git in excalidraw\?/);
+  assert.equal(await count('switch'), 0);
+  await key('Escape');
+  assert.equal(await count('switch') + await count('init') + await count('leave'), 0, 'Esc gives up the whole switch');
+  assert.equal(await at(view), 'SEARCH');
+  await pick();
+  await key('ArrowLeft', 'Enter');
+  assert.deepEqual([await count('init'), await last('switch')], [0, { path: 'F:\\excalidraw' }]);
+  await pick();
+  await key('Enter');
+  assert.deepEqual(await last('init'), { path: 'F:\\excalidraw' });
+  assert.equal(await count('switch'), 2);
+  // When git cannot do it, the project does not open as if it had.
+  await view.evaluate(() => { answers.init = () => { throw Error('git did not start'); }; });
+  await pick();
+  await key('Enter');
+  assert.equal(await text('.notice'), 'git did not start');
+  assert.equal(await count('switch'), 2);
+}));
+
+test('the preview: the README of the project, or its commits, or that there is nothing', () => on({}, async ({ view, key, pause, text, count }) => {
+  const [main, left, side] = [await view.locator('main').boundingBox(), await view.locator('section').boundingBox(), await view.locator('aside').boundingBox()];
+  assert.ok(left.x > 0 && left.x + left.width < main.x);
+  assert.equal(Math.round(left.width), Math.round(side.width));
+  assert.match(await text('section header'), /beacon\s+README/);
+  assert.match(await text('section .sheet'), /^Beacon\s+A small program that finds the nearest pipe\.\s+•\s+Starts with Windows\s+•\s+Needs no settings\s+Start it with:\s+cargo run\s+Key/);
+  await key('ArrowUp', 'ArrowDown');
+  await pause(200);
+  assert.match(await text('section'), /excalidraw\s+Recent commits\s+Draw the arrows first\s+1f2e3d4 · Kim · 2 days ago/);
+  await key('ArrowDown');
+  await pause(200);
+  assert.match(await text('section'), /SpecAdapt\s+Not available: there is no README here, and no commits\./);
+  // Back again: that is known, and not read twice.
+  const asked = await count('about');
+  await key('ArrowUp');
+  await pause(200);
+  assert.match(await text('section'), /Draw the arrows first/);
+  assert.equal(await count('about'), asked);
+  await key('Escape');
+  await pause(200);
+  assert.match(await text('section header'), /beacon/, 'the current project when the user is on none');
+  await view.evaluate(() => { answers.about = () => ({ asleep: 'Ubuntu' }); });
+  await key('ArrowUp');
+  await pause(200);
+  assert.match(await text('section'), /Ubuntu is not running\. A preview does not start it/);
+}));
+
+test('the preview of a file follows the keyboard and the mouse', () => on({}, async ({ view, key, last, row, pause, text, count }) => {
+  const title = () => text('section header strong');
+  await view.keyboard.type('core');
+  await pause(200);
+  assert.deepEqual(await last('preview'), { path: 'src/core.rs' });
+  assert.equal(await title(), 'core.rs');
+  await key('ArrowDown');
+  await pause(200);
+  assert.deepEqual(await last('preview'), { path: 'ui/kit/core.js' });
+  await view.mouse.move(9, 9);
+  await row('core.rs').hover();
+  await pause(300);
+  assert.equal(await title(), 'core.rs', 'the mouse goes first');
+  await view.locator('main > .ui-keys').hover();
+  await pause(300);
+  assert.equal(await title(), 'core.js', 'and gives it back');
+  // Nothing is read for rows that are only passed.
+  const asked = await count('preview');
+  await key('Control+a', 'Delete', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown');
+  await pause(200);
+  assert.ok(await count('preview') - asked <= 1);
+  assert.equal(await title(), 'main.rs', 'the open tabs');
+  await key('ArrowUp');
+  await pause(200);
+  assert.match(await text('section .note'), /changes that are not/);
+  await key('End');
+  await pause(200);
+  assert.match(await text('section'), /Settings\s+This tab shows no file\./);
+  await row('docs').click();
+  await row('img').click();
+  await row('one.png').hover();
+  await pause(300);
+  assert.match(await text('section header'), /one\.png\s+320 × 180/);
+}));
+
+test('the preview of a match shows its line, and a late answer does not replace a newer one', () => on({}, async ({ view, key, last, pause, text }) => {
+  await key('Control+f');
+  await view.keyboard.type('pipe');
+  await pause(400);
+  assert.deepEqual(await last('preview'), { path: 'docs/guide.md', line: 3 });
+  await key('ArrowDown', 'ArrowDown', 'ArrowDown');
+  await pause(200);
+  assert.deepEqual(await last('preview'), { path: 'src/main.rs', line: 40 });
+  assert.match(await text('section header'), /main\.rs\s+line 40/);
+  const hit = await view.locator('section .hit').boundingBox(), sheet = await view.locator('section .sheet').boundingBox();
+  assert.ok(Math.abs(hit.y + hit.height / 2 - sheet.y - sheet.height / 2) < 30, 'in the middle');
+  assert.equal(await text('section mark'), 'pipe');
+  await view.evaluate(() => {
+    const { preview } = answers;
+    answers.preview = async args => {
+      if (args.line === 12) await new Promise(resolve => setTimeout(resolve, 300));
+      return preview(args);
+    };
+  });
+  await key('ArrowUp');
+  await pause(120);
+  await key('ArrowDown', 'ArrowUp', 'ArrowUp', 'ArrowUp');
+  await pause(500);
+  assert.match(await text('section header'), /guide\.md/);
+}));
+
+test('Esc ends the selection and goes back to the search, and only leaves from there', () => on({}, async ({ view, row, marquee, key, count }) => {
+  const selected = () => view.locator('.file[aria-selected=true]').count();
+  // Each of these is one Esc away from the search, and two from leaving.
+  const cases = {
+    'a selection in the repository': () => marquee('core.rs', 'main.rs'),
+    'several of them': async () => { await marquee('core.rs', 'core.rs'); await marquee('main.rs', 'main.rs'); },
+    'a selection in the tabs': () => marquee('main.rs', 'main.rs', 'nav'),
+    'a selection, with the keyboard in the search': async () => { await marquee('core.rs', 'core.rs'); await view.locator('.filter input').focus(); },
+    'the keyboard in the tabs': () => key('Shift+Tab'),
+    'the keyboard in the repository': () => key('Shift+Tab', 'Shift+Tab'),
+    'a file that was clicked': () => row('core.rs').click(),
+    'a button': () => view.getByLabel('Reload repository').focus(),
+  };
+  let left = 0;
+  for (const [name, begin] of Object.entries(cases)) {
+    await begin();
+    await key('Escape');
+    assert.deepEqual([await selected(), await at(view), await count('leave')], [0, 'SEARCH', left], name);
+    await key('Escape');
+    assert.equal(await count('leave'), ++left, name + ', then leave');
+  }
+  // One step at a time: the marquee, then the selection that was there before it.
+  await marquee('README.md', 'README.md');
+  await view.waitForTimeout(60); // the selections have come under the tree, as in marquee()
+  const box = await row('core.rs').boundingBox();
+  await view.mouse.move(box.x - 6, box.y + 8);
+  await view.mouse.down();
+  await view.mouse.move(box.x + 100, box.y + 12, { steps: 3 });
+  assert.equal(await selected(), 2);
+  await key('Escape');
+  await view.mouse.up();
+  assert.equal(await selected(), 1);
+  await key('Escape');
+  assert.deepEqual([await selected(), await at(view)], [0, 'SEARCH']);
+  // Held down, it is one step only.
+  await marquee('core.rs', 'core.rs');
+  await view.keyboard.down('Escape');
+  for (let i = 0; i < 4; i++) await view.keyboard.down('Escape');
+  await view.keyboard.up('Escape');
+  assert.equal(await count('leave'), left);
+}));
+
+test('Esc empties the search before it leaves, and Ctrl+Z brings the text back', () => on({}, async ({ view, key, count, names, found, marquee, last, pause }) => {
+  const field = view.locator('.filter input'), all = await names('aside');
+  await view.keyboard.type('core');
+  assert.deepEqual(await names('aside'), ['src', 'core.rs', 'ui', 'kit', 'core.js']);
+  await key('Escape');
+  assert.deepEqual([await field.inputValue(), await at(view), await count('leave')], ['', 'SEARCH', 0]);
+  assert.deepEqual([await names('aside'), await found()], [all, []], 'the whole repository is back');
+  await key('Control+z');
+  assert.equal(await field.inputValue(), 'core');
+  assert.deepEqual(await names('aside'), ['src', 'core.rs', 'ui', 'kit', 'core.js']);
+  await key('Escape', 'Escape');
+  assert.equal(await count('leave'), 1);
+
+  // In the search in files too, which stays what it is.
+  await key('Control+f');
+  await view.keyboard.type('pipe');
+  await pause(250);
+  await key('Escape');
+  assert.deepEqual([await field.inputValue(), await field.getAttribute('placeholder'), await count('leave')], ['', 'Search in files', 1]);
+  assert.equal((await last('search')).query, '', 'the program stops searching');
+  await key('Control+p');
+
+  // From a list that the text has narrowed: the selection, the text, then out.
+  await view.keyboard.type('core');
+  await marquee('core.rs', 'core.rs');
+  await key('Escape');
+  assert.deepEqual([await field.inputValue(), await at(view), await view.locator('.file[aria-selected=true]').count()], ['core', 'SEARCH', 0]);
+  await key('Escape');
+  assert.deepEqual([await field.inputValue(), await count('leave')], ['', 1]);
+  await key('Escape');
+  assert.equal(await count('leave'), 2);
+  // With the keyboard in the search its text goes first.
+  await marquee('core.rs', 'core.rs');
+  await view.keyboard.type('m');
+  await key('Escape');
+  assert.deepEqual([await field.inputValue(), await view.locator('.file[aria-selected=true]').count()], ['', 1]);
 }));
 
 test('Esc closes what is open first, then leaves; opening again starts clean', () => on({}, async ({ view, key, count, open, names }) => {
@@ -307,6 +970,8 @@ test('Esc closes what is open first, then leaves; opening again starts clean', (
   await key('ArrowUp', 'Escape');
   assert.equal(await count('leave'), 0);
   await key('ArrowUp', 'ArrowDown', 'Enter', 'Escape');
+  assert.equal(await count('leave'), 0);
+  await key('Escape'); // the text
   assert.equal(await count('leave'), 0);
   await key('Escape');
   assert.equal(await count('leave'), 1);
@@ -316,11 +981,41 @@ test('Esc closes what is open first, then leaves; opening again starts clean', (
   assert.equal(await view.locator('.panel').isVisible(), false);
   await open();
   assert.equal(await view.locator('.filter input').inputValue(), '');
-  assert.equal((await names('main')).length > 8, true);
+  assert.equal((await names('aside')).length > 8, true);
+}));
+
+test('the bars on top tell how VS Code is, how many files there are, and what is selected', () => on({}, async ({ view, row, text, key, state, marquee, pause }) => {
+  assert.deepEqual([await text('.history .state'), await text('aside .count'), await text('nav .count')], ['VS Code', '55 files', '']);
+  assert.equal(await view.locator('.panel footer:visible').count(), 0, 'no line for them at the bottom');
+  // The repository has its own name on top. A very long one leaves room for the count.
+  const name = view.locator('aside header strong');
+  assert.deepEqual([await name.innerText(), await name.getAttribute('title')], ['beacon', 'F:\\beacon']);
+  const other = 'a-very-long-name-for-a-repository-that-nobody-would-want-to-type-twice';
+  await view.evaluate(name => ender.emit('state', { project: { path: 'F:\\' + name, name, open: false } }), other);
+  assert.equal(await name.innerText(), other);
+  assert.equal(await view.locator('aside .count').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await view.evaluate(project => ender.emit('state', { project }), state.project);
+  const all = view.getByLabel('Close all tabs'), shut = view.locator('nav header .link');
+  assert.deepEqual([await all.isVisible(), await shut.isVisible()], [true, false]);
+  await row('README.md', 'nav').click({ modifiers: ['Control'] });
+  assert.deepEqual([await all.isVisible(), await shut.isVisible()], [false, true], 'one of the two closes what is selected, or all');
+  await marquee('core.rs', 'main.rs');
+  assert.deepEqual([await text('aside .count'), await text('nav .count')], ['2 files selected', '']);
+  // The question whether to delete has its line for itself, and all of it can be read.
+  await key('Delete');
+  await pause(250);
+  const words = view.locator('.confirm > span').first();
+  assert.equal(await words.innerText(), 'Move 2 files to the Recycle Bin?');
+  assert.equal(await words.evaluate(node => node.scrollWidth <= node.clientWidth), true, 'it is not cut off');
+  assert.equal(await view.locator('.undo footer strong').isVisible(), false);
+  await key('Escape', 'Escape');
+  assert.equal(await view.locator('.undo').isVisible(), false);
+  await view.evaluate(state => ender.emit('open', { ...state, code: 'closed', tabs: [] }), state);
+  assert.deepEqual([await text('.history .state'), await all.isVisible()], ['VS Code is closed', false]);
 }));
 
 test('an error is shown, and VS Code without its helper is said to be read only', () => on({ state: { code: 'cached' } }, async ({ view, row, text }) => {
-  assert.match(await text('nav footer'), /read only/);
+  assert.match(await text('.history .state'), /read only/);
   await view.evaluate(() => { answers.close = () => { throw Error('No helper.'); }; });
   await row('main.rs', 'nav').hover();
   await row('main.rs', 'nav').locator('.shut').click();

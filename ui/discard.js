@@ -2,7 +2,7 @@
 // What it deletes cannot be brought back, so one click never does it.
 //
 //   const discard = ui.mount('discard', host, { label, question, run, rest })
-//     label      - accessible name of the button ("Delete prompt and response")
+//     label      - accessible name of the button ("Move to the Recycle Bin (Del)")
 //     question() - what it asks, as text
 //     run()      - delete; the button shows that it is working until this settles
 //     rest()     - takes the cursor back when the user decides against it
@@ -12,20 +12,20 @@
 //   discard.ask()    - from the keyboard: put the question, with the cursor on its answer.
 //                      False when there is nothing to delete.
 (() => {
-  const { el, icon, button, define, onEscape } = globalThis.AIS.ui;
+  const { el, icon, button, define, onEscape } = globalThis.Pearl.ui;
 
   const css = `
   @scope (.ui-discard) {
     :scope { display: flex; align-items: center; flex: 0 1 auto; }
-    .tool:enabled:is(:hover, :focus-visible) { color: var(--ais-error); background: color-mix(in srgb, var(--ais-error) 12%, transparent); }
+    .tool:enabled:is(:hover, :focus-visible) { color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); }
     .confirm { display: flex; align-items: center; gap: 4px; padding: 0 3px 0 11px; height: 30px; font-size: 12.5px;
-                border-radius: 9px; background: color-mix(in srgb, var(--ais-error) 10%, transparent);
-                animation: discard-in 180ms var(--ais-ease-spring); }
+                border-radius: 9px; background: color-mix(in srgb, var(--error) 10%, transparent);
+                animation: discard-in 180ms var(--ease-spring); }
     .confirm > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 6px; }
     .confirm button { flex: none; height: 24px; padding: 0 9px; border-radius: 6px; }
-    .yes { color: var(--ais-error); font-weight: 600; }
-    .yes:enabled:hover { background: color-mix(in srgb, var(--ais-error) 16%, transparent); }
-    .confirm .loading { border-color: var(--ais-error); border-right-color: transparent; margin-right: 8px; }
+    .yes { color: var(--error); font-weight: 600; }
+    .yes:enabled:hover { background: color-mix(in srgb, var(--error) 16%, transparent); }
+    .confirm .loading { border-color: var(--error); border-right-color: transparent; margin-right: 8px; }
     @media (prefers-reduced-motion: reduce) { .confirm { animation: none; } }
   }
   @keyframes discard-in { from { opacity: 0; transform: translateX(6px); } }
@@ -63,7 +63,7 @@
         return true;
       }
       function withdraw() {
-        const here = host.contains(host.getRootNode().activeElement);
+        const here = host.contains(document.activeElement);
         set('idle');
         if (here) rest?.();
       }
@@ -74,11 +74,7 @@
         set('running');
         try { await run(); } finally { set('idle'); }
       };
-      onEscape(host, () => {
-        if (state !== 'asking') return false;
-        withdraw();
-        return true;
-      });
+      onEscape(host, () => (state === 'asking' ? 'cancel' : ''), withdraw);
       host.addEventListener('focusout', e => {
         if (state === 'asking' && !host.contains(e.relatedTarget)) set('idle');
       });

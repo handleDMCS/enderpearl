@@ -10,7 +10,7 @@ use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Version control data, installed dependencies and tool caches: never what anybody looks for, and
-/// often most of the files under a project. The same list as in the Repository skin.
+/// often most of the files under a project.
 const SKIPPED: [&str; 19] = [
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache",
     ".tox", ".gradle", ".next", ".nuxt", ".turbo", ".cache", ".svelte-kit", ".zig-cache", ".parcel-cache",
@@ -88,26 +88,58 @@ pub fn list(root: &Path, hidden: &GlobSet) -> Result<Listing, String> {
     Ok(out)
 }
 
-/// Calls `changed` after files or folders appear, go away or change their name: once per burst.
-/// Ends when the watcher is dropped.
-pub fn watch(root: &Path, changed: impl Fn() + Send + 'static) -> Option<RecommendedWatcher> {
+#[derive(Default)]
+pub struct Changes {
+    pub tree: bool,
+    /// Empty for a rescan or a large batch.
+    pub paths: std::collections::HashSet<String>,
+}
+
+/// Saves affect search and preview. Only a change of names or excludes needs a new listing.
+pub fn watch(root: &Path, changed: impl Fn(Changes) + Send + 'static) -> Option<RecommendedWatcher> {
     let (tell, told) = channel();
+    let folder = root.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
+        if event.need_rescan() {
+            let _ = tell.send((true, String::new()));
+            return;
+        }
         let moves = matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)));
-        let skipped = |path: &PathBuf| path.components().any(|c| SKIPPED.iter().any(|s| c.as_os_str() == *s));
-        if event.need_rescan() || (moves && !event.paths.iter().all(skipped)) {
-            let _ = tell.send(());
+        if !moves && !matches!(event.kind, EventKind::Modify(_)) {
+            return;
+        }
+        for path in event.paths {
+            let Ok(path) = path.strip_prefix(&folder) else { continue };
+            if path.components().any(|c| SKIPPED.iter().any(|s| c.as_os_str() == *s)) {
+                continue;
+            }
+            let path = path.to_string_lossy().replace('\\', "/");
+            let _ = tell.send((moves || path == ".vscode/settings.json", path));
         }
     })
     .ok()?;
     watcher.watch(root, RecursiveMode::Recursive).ok()?;
     std::thread::spawn(move || {
-        while told.recv().is_ok() {
+        while let Ok(first) = told.recv() {
             // Until it is quiet, but a long build must not hold the news back.
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(1) && told.recv_timeout(Duration::from_millis(150)).is_ok() {}
-            changed();
+            let mut changes = Changes::default();
+            let mut all = false;
+            for (tree, path) in std::iter::once(first).chain(std::iter::from_fn(|| {
+                if start.elapsed() >= Duration::from_secs(1) { return None; }
+                told.recv_timeout(Duration::from_millis(150)).ok()
+            })) {
+                changes.tree |= tree;
+                all |= path.is_empty() || changes.paths.len() >= 256;
+                if !all {
+                    changes.paths.insert(path);
+                }
+            }
+            if all {
+                changes.paths.clear();
+            }
+            changed(changes);
         }
     });
     Some(watcher)
@@ -115,6 +147,9 @@ pub fn watch(root: &Path, changed: impl Fn() + Send + 'static) -> Option<Recomme
 
 /// The full path of something in the project. Nothing leads out of it.
 pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
+    if root.as_os_str().is_empty() {
+        return Err("No project is open.".into());
+    }
     let relative = Path::new(path);
     let plain = !path.is_empty() && relative.components().all(|c| matches!(c, Component::Normal(_)));
     if plain { Ok(root.join(path.replace('/', "\\"))) } else { Err(format!("\"{path}\" is not a path in this project.")) }
@@ -173,17 +208,20 @@ mod tests {
     }
 
     #[test]
-    fn a_watcher_tells_of_new_files_only() {
+    fn a_watcher_distinguishes_saves_from_changes_to_the_tree() {
         let dir = folder("watch");
         create(&dir.join("old.txt"), false).unwrap();
         create(&dir.join("node_modules"), true).unwrap();
         let (tell, told) = channel();
-        let watcher = watch(&dir, move || tell.send(()).unwrap()).unwrap();
+        let watcher = watch(&dir, move |changes| drop(tell.send(changes))).unwrap();
         std::fs::write(dir.join("old.txt"), "changed").unwrap();
+        let saved = told.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!saved.tree);
+        assert!(saved.paths.contains("old.txt"));
         create(&dir.join("node_modules/x"), false).unwrap();
         assert!(told.recv_timeout(Duration::from_millis(700)).is_err());
         create(&dir.join("new.txt"), false).unwrap();
-        told.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().tree);
         drop(watcher);
         std::fs::remove_dir_all(dir).unwrap();
     }

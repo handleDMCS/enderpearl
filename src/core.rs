@@ -11,10 +11,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bridge::{Bridge, News, State, Window};
+use crate::git::{self, Git, Repositories};
+use crate::preview::{self, Preview};
 use crate::search::{Query, Search};
 use crate::settings::{self, Settings};
-use crate::vscode::{Tab, VsCode};
-use crate::{helper, project, win};
+use crate::vscode::{Tab, VsCode, folder_args};
+use crate::{helper, project, win, wsl};
 
 /// Agents start only if the project opens within this time. Later, a switch was given up.
 const SWITCH: Duration = Duration::from_secs(120);
@@ -48,6 +50,11 @@ pub enum Ui {
 
 type Reply = Result<Value, String>;
 
+struct Target {
+    root: PathBuf,
+    window: Option<Arc<Window>>,
+}
+
 /// What the overlay shows at the moment.
 #[derive(Default)]
 struct Session {
@@ -56,6 +63,8 @@ struct Session {
     root: Option<PathBuf>,
     running: bool,
     visible: bool,
+    revision: u64,
+    open: Vec<PathBuf>,
     watcher: Option<RecommendedWatcher>,
     /// What to type into terminals once this project has opened.
     pending: Option<(PathBuf, Vec<String>, Instant)>,
@@ -71,6 +80,9 @@ pub struct Core {
     pub picking: AtomicBool,
     bridge: Arc<Bridge>,
     search: Search,
+    repositories: Repositories,
+    /// The picture in the preview, and its kind.
+    pub pictured: Mutex<(&'static str, Vec<u8>)>,
     session: Mutex<Session>,
     ui: Box<dyn Fn(Ui) + Send + Sync>,
 }
@@ -88,6 +100,8 @@ struct Place {
 impl Core {
     pub fn new(home: PathBuf, settings: Settings, ui: impl Fn(Ui) + Send + Sync + 'static) -> Arc<Core> {
         Arc::new(Core {
+            repositories: Repositories::load(&home),
+            pictured: Mutex::default(),
             home,
             code: VsCode::find(),
             settings: Mutex::new(settings),
@@ -117,27 +131,19 @@ impl Core {
 
     /// Starts a session: finds the window and the project that the user is in. Returns what the page shows.
     pub fn begin(self: &Arc<Self>) -> Value {
-        let window = self.bridge.last_used();
         let code = self.code.as_ref();
-        let running = window.is_some() || code.is_some_and(VsCode::is_running);
         let recent = code.map(|code| code.recent(RECENT)).unwrap_or_default();
+        // A helper can connect or go away while we read the list.
+        let mut session = self.session.lock().unwrap();
+        let window = self.bridge.last_used();
+        let running = window.is_some() || code.is_some_and(VsCode::is_running);
         let root = match &window {
-            Some(window) => window.state().folder,
+            Some(window) => window.folder(),
             None => code.filter(|_| running).and_then(VsCode::last_folder).or_else(|| recent.first().cloned()),
         };
-        let root = root.filter(|root| root.is_dir()).map(|root| as_listed(root, &recent));
-        let mut session = self.session.lock().unwrap();
-        let watched = session.watcher.is_some() && session.root == root;
-        if !watched {
-            let core = Arc::downgrade(self);
-            let tell = move || {
-                if let Some(core) = core.upgrade() {
-                    core.emit("files", &Value::Null);
-                }
-            };
-            session.watcher = root.as_ref().and_then(|root| project::watch(root, tell));
-        }
-        (session.window, session.root, session.running, session.visible) = (window, root, running, true);
+        self.watch(&mut session, root.map(|root| as_listed(root, &recent)));
+        session.open = self.open_folders();
+        (session.window, session.running, session.visible) = (window, running, true);
         drop(session);
         if running && self.session.lock().unwrap().window.is_none() {
             // Losing the keyboard to the overlay has just made VS Code save its tabs.
@@ -154,6 +160,26 @@ impl Core {
         state
     }
 
+    fn watch(self: &Arc<Self>, session: &mut Session, root: Option<PathBuf>) {
+        if session.watcher.is_some() && session.root == root {
+            return;
+        }
+        session.root = root.filter(|path| wsl::asleep(path).is_none() && path.is_dir());
+        session.watcher = session.root.as_ref().and_then(|root| {
+            let core = Arc::downgrade(self);
+            let folder = root.clone();
+            project::watch(root, move |changes| {
+                if let Some(core) = core.upgrade() {
+                    core.emit("files", &json!({ "root": folder, "tree": changes.tree, "paths": changes.paths }));
+                }
+            })
+        });
+    }
+
+    fn open_folders(&self) -> Vec<PathBuf> {
+        self.bridge.windows().iter().filter_map(|w| w.folder()).collect()
+    }
+
     /// The overlay is gone: nothing needs to be watched or searched for it.
     pub fn end(&self) {
         let mut session = self.session.lock().unwrap();
@@ -161,21 +187,24 @@ impl Core {
         session.watcher = None;
         drop(session);
         self.search.stop();
+        *self.pictured.lock().unwrap() = Default::default();
     }
 
     /// The part of the state that changes while the overlay is open.
     fn state(&self) -> Value {
-        let session = self.session.lock().unwrap();
-        let (window, root, running) = (session.window.clone(), session.root.clone(), session.running);
+        let mut session = self.session.lock().unwrap();
+        // Number snapshots before reading tabs. A slow cache read can finish after the helper connects.
+        session.revision += 1;
+        let (revision, open) = (session.revision, session.open.clone());
+        let (live, root, running) = (session.window.as_ref().map(|w| w.state()), session.root.clone(), session.running);
         drop(session);
-        let live = window.map(|w| w.state());
         let code = if live.is_some() { "live" } else if running { "cached" } else { "closed" };
         let State { tabs, terminals, .. } = live.unwrap_or_else(|| State {
             tabs: self.code.as_ref().zip(root.as_ref()).map(|(code, root)| code.tabs(root)).unwrap_or_default(),
             ..State::default()
         });
         let tabs: Vec<Value> = tabs.iter().map(|tab| describe(tab, root.as_deref())).collect();
-        json!({ "project": root.as_deref().map(named), "tabs": tabs, "terminals": terminals, "code": code })
+        json!({ "revision": revision, "openFolders": open, "project": root.as_deref().map(named), "tabs": tabs, "terminals": terminals, "code": code })
     }
 
     fn tell_state(&self) {
@@ -186,7 +215,7 @@ impl Core {
 
     fn recents(&self, recent: Vec<PathBuf>, limit: usize) -> Value {
         let current = self.session.lock().unwrap().root.clone();
-        let open: Vec<PathBuf> = self.bridge.windows().iter().filter_map(|w| w.state().folder).collect();
+        let open = self.open_folders();
         let missing = current.filter(|root| !recent.iter().any(|path| win::same_path(path, root)));
         let list = missing.into_iter().chain(recent).take(limit).map(|path| {
             let mut entry = named(&path);
@@ -207,7 +236,7 @@ impl Core {
             News::Quit => self.quit(),
             News::State { window, new } => {
                 let mut session = self.session.lock().unwrap();
-                let folder = window.state().folder;
+                let folder = window.folder();
                 let here = |other: &Path| folder.as_deref().is_some_and(|f| win::same_path(f, other));
                 if new && session.pending.as_ref().is_some_and(|(path, ..)| here(path)) {
                     let (_, commands, since) = session.pending.take().unwrap();
@@ -217,24 +246,42 @@ impl Core {
                         std::thread::spawn(move || window.tell("run", json!({ "commands": commands })));
                     }
                 }
+                if !session.visible {
+                    return;
+                }
+                let open = self.open_folders();
+                let changed = open != session.open;
+                session.open = open;
                 // The helper may come while the overlay already works from the caches.
-                if session.window.is_none() && session.root.as_deref().is_none_or(here) {
+                if session.window.is_none() && (session.root.as_deref().is_none_or(here) || (new && self.bridge.windows().len() == 1)) {
                     session.window = Some(window.clone());
                 }
+                session.running = true;
                 let ours = session.window.as_ref().is_some_and(|w| w.id == window.id);
+                if ours && !session.root.as_deref().is_some_and(here) && session.root != folder {
+                    self.watch(&mut session, folder);
+                }
                 drop(session);
-                if ours {
+                if ours || changed {
                     self.tell_state();
                 }
             }
             News::Gone(id) => {
                 let mut session = self.session.lock().unwrap();
-                if session.window.as_ref().is_some_and(|w| w.id == id) {
-                    session.window = None;
-                    session.running = self.code.as_ref().is_some_and(VsCode::is_running);
-                    drop(session);
-                    self.tell_state();
+                if !session.visible {
+                    return;
                 }
+                session.open = self.open_folders();
+                if session.window.as_ref().is_some_and(|w| w.id == id) {
+                    // A replacement helper can have arrived before this one disconnected.
+                    session.window = self.bridge.windows().into_iter().find(|w| match (w.folder(), &session.root) {
+                        (Some(folder), Some(root)) => win::same_path(&folder, root),
+                        (folder, root) => &folder == root,
+                    });
+                }
+                session.running = !self.bridge.windows().is_empty() || self.code.as_ref().is_some_and(VsCode::is_running);
+                drop(session);
+                self.tell_state();
             }
         }
     }
@@ -242,7 +289,7 @@ impl Core {
     // -------------------------------------------------------- the requests
 
     /// Runs one request of the page. Each runs on a thread of its own.
-    pub fn handle(self: &Arc<Self>, name: &str, args: Value) -> Reply {
+    pub fn handle(self: &Arc<Self>, name: &str, args: Value, project: Option<&str>) -> Reply {
         let text = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
         let texts = |key: &str| -> Vec<String> { serde_json::from_value(args[key].clone()).unwrap_or_default() };
         let leave = args["leave"] == true;
@@ -255,19 +302,25 @@ impl Core {
             "search" => return done(self.find(serde_json::from_value(args).map_err(|e| e.to_string())?)),
             "open" => {
                 let files = serde_json::from_value(args["files"].clone()).map_err(|e| e.to_string())?;
-                return done(self.open(files, leave));
+                return done(self.open(&self.target(project)?, files, leave));
             }
-            "focus" => return done(self.focus(&text("tab"), leave)),
-            "close" => return done(self.close(&texts("tabs"))),
-            "create" => return done(self.create(&text("path"), args["directory"] == true, args["open"] == true, leave)),
-            "remove" => return done(self.remove(&texts("paths"))),
-            "projects" => return Ok(self.recents(self.code()?.recent(usize::MAX), usize::MAX)),
+            "focus" => return done(self.focus(&self.target(project)?, &text("tab"), leave)),
+            "close" => return done(self.close(&self.target(project)?, &texts("tabs"))),
+            "create" => return done(self.create(&self.target(project)?, &text("path"), args["directory"] == true, args["open"] == true, leave)),
+            "remove" => return done(self.remove(&self.target(project)?, &texts("paths"))),
+            "projects" => return Ok(self.projects(&text("scan"))),
+            "preview" => return self.preview(&text("path"), args["line"].as_u64().map(|line| line as usize)),
+            "about" => return Ok(about(Path::new(&text("path")))),
+            "commits" => return self.git(Path::new(&text("path"))).and_then(|(git, path)| git::commits(&git, &path)),
+            "fresh" => return Ok(self.is_fresh(Path::new(&text("path"))).into()),
+            "init" => return self.git(Path::new(&text("path"))).and_then(|(git, path)| git.run(&path, &["init"])).map(Value::from),
             "pick" => return Ok(self.pick()),
-            "switch" => return done(self.switch(Path::new(&text("path")))),
+            "switch" => return done(self.switch(&self.target(project)?, Path::new(&text("path")), args["focusOnly"] == true)),
             "forget" => return done(self.forget(Path::new(&text("path")))),
             "settings" => {
                 let mut next: Settings = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 next.agents.retain(|agent| !agent.command.trim().is_empty());
+                next.git.retain(|git| !git.command.trim().is_empty());
                 next.save(&self.home)?;
                 *self.settings.lock().unwrap() = next;
             }
@@ -276,12 +329,81 @@ impl Core {
         Ok(Value::Bool(true))
     }
 
-    fn root(&self) -> Result<PathBuf, String> {
-        self.session.lock().unwrap().root.clone().ok_or_else(|| "No project is open.".into())
+    /// All projects: those VS Code remembers, then the repositories of the ticked gits. `scan`: look for
+    /// new ones, "all" with every ticked git, "due" with those whose last scan is old. The page hears
+    /// of each batch.
+    fn projects(self: &Arc<Self>, scan: &str) -> Value {
+        let gits = self.settings.lock().unwrap().git.clone();
+        let jobs = if scan.is_empty() { vec![] } else { self.repositories.due(&gits, scan == "all") };
+        if !jobs.is_empty() {
+            let core = self.clone();
+            std::thread::spawn(move || core.repositories.scan(jobs, || core.emit("projects", &core.projects(""))));
+        }
+        let recent = self.code.as_ref().map(|code| code.recent(usize::MAX)).unwrap_or_default();
+        let known: std::collections::HashSet<String> = recent.iter().map(|path| win::plain(path)).collect();
+        let mut list = self.recents(recent, usize::MAX);
+        let open = self.open_folders();
+        for path in self.repositories.list(&gits) {
+            if known.contains(&win::plain(&path)) {
+                continue;
+            }
+            let mut entry = named(&path);
+            entry["open"] = open.iter().any(|other| win::same_path(other, &path)).into();
+            entry["found"] = true.into();
+            list.as_array_mut().unwrap().push(entry);
+        }
+        json!({ "list": list, "git": self.repositories.sources(&gits) })
     }
 
-    fn window(&self) -> Option<Arc<Window>> {
-        self.session.lock().unwrap().window.clone()
+    /// The git for a folder. Not for one in WSL while that does not run.
+    fn git(&self, folder: &Path) -> Result<(Git, PathBuf), String> {
+        if let Some(distro) = wsl::asleep(folder) {
+            return Err(format!("{distro} is not running."));
+        }
+        let git = Git::for_folder(&self.settings.lock().unwrap().git, folder);
+        Ok((git.ok_or("No git in the list works in this folder.")?, folder.to_owned()))
+    }
+
+    /// Whether this folder is about to become a project, and git can start in it: VS Code has never had
+    /// it, and it is in no repository.
+    fn is_fresh(&self, folder: &Path) -> bool {
+        let git = Git::for_folder(&self.settings.lock().unwrap().git, folder).is_some();
+        let known = || self.code.as_ref().is_some_and(|code| code.recent(usize::MAX).iter().any(|path| win::same_path(path, folder)));
+        git && wsl::place(folder).is_none() && !git::is_in_repository(folder) && !known()
+    }
+
+    /// Of a tab that shows a file of no project the path is a full one.
+    fn preview(&self, path: &str, line: Option<usize>) -> Reply {
+        let root = self.session.lock().unwrap().root.clone().unwrap_or_default();
+        let file = root.join(path.replace('/', "\\"));
+        if let Some(distro) = wsl::asleep(&file) {
+            return Err(format!("{distro} is not running."));
+        }
+        Ok(match preview::file(&file, line)? {
+            Preview::Text { from, lines, more } => json!({ "from": from, "lines": lines, "more": more }),
+            Preview::Picture { kind, bytes } => {
+                *self.pictured.lock().unwrap() = (kind, bytes);
+                json!({ "picture": true })
+            }
+            Preview::Nothing(why) => json!({ "nothing": why }),
+        })
+    }
+
+    fn root(&self) -> Result<PathBuf, String> {
+        let root = self.session.lock().unwrap().root.clone().ok_or("No project is open.")?;
+        if let Some(distro) = wsl::asleep(&root) {
+            return Err(format!("{distro} is not running."));
+        }
+        Ok(root)
+    }
+
+    // A relative path belongs to the project on screen when the user chose it.
+    fn target(&self, project: Option<&str>) -> Result<Target, String> {
+        let session = self.session.lock().unwrap();
+        if !session.visible || project.map(Path::new) != session.root.as_deref() {
+            return Err("The project has changed. Choose again.".into());
+        }
+        Ok(Target { root: session.root.clone().unwrap_or_default(), window: session.window.clone() })
     }
 
     fn tree(&self, known: &str) -> Reply {
@@ -297,32 +419,44 @@ impl Core {
     }
 
     fn find(&self, query: Query) -> Result<(), String> {
+        if query.query.trim().is_empty() {
+            self.search.cancel_older(query.serial);
+            return Ok(());
+        }
         let (root, code) = (self.root()?, self.code()?);
         let ripgrep = code.ripgrep().ok_or("VS Code's ripgrep was not found, so there is no search in files.")?;
         self.search.run(&ripgrep, &root, &code.excludes(Some(&root), true), &query, |found| self.emit("hits", &found))
     }
 
-    fn open(&self, files: Vec<Place>, leave: bool) -> Result<(), String> {
-        let root = self.session.lock().unwrap().root.clone().unwrap_or_default();
+    fn open(&self, target: &Target, files: Vec<Place>, leave: bool) -> Result<(), String> {
+        let root = &target.root;
+        if root.as_os_str().is_empty() && files.iter().any(|file| !Path::new(&file.path).is_absolute()) {
+            return Err("No project is open.".into());
+        }
         // A tab of a file outside the project comes back with its full path.
         let full = |path: &str| root.join(path.replace('/', "\\"));
         if let Some(gone) = files.iter().map(|f| full(&f.path)).find(|path| !path.exists()) {
             return Err(format!("{} is not there any more.", gone.display()));
         }
-        if let Some(window) = self.window() {
+        if let Some(window) = &target.window {
             let files: Vec<Value> = files
                 .iter()
                 .map(|f| json!({ "path": full(&f.path), "line": f.line, "column": f.column, "end": f.end }))
                 .collect();
             let args = json!({ "files": files, "leave": leave });
-            return self.go(&window, "open", args, leave);
+            return self.go(window, "open", args, leave);
         }
-        // Without the helper VS Code takes the files, and the keyboard with them.
-        let mut args = vec![root.clone().into_os_string()];
-        args.retain(|root| !root.is_empty());
+        // Without the helper VS Code takes the files, and the keyboard with them. For those in WSL it
+        // wants the distro once, and then their paths there.
+        let mut args = vec![];
+        if let Some(place) = wsl::place(root) {
+            args.extend(["--remote".into(), format!("wsl+{}", place.distro).into()]);
+        }
+        let own = |path: PathBuf| wsl::place(&path).map_or_else(|| path.into_os_string(), |place| place.path.into());
+        args.extend((!root.as_os_str().is_empty()).then(|| own(root.clone())));
         for file in &files {
             args.push("--goto".into());
-            let mut place = full(&file.path).into_os_string();
+            let mut place = own(full(&file.path));
             if let Some(line) = file.line {
                 place.push(format!(":{line}:{}", file.column + 1));
             }
@@ -338,14 +472,14 @@ impl Core {
         Ok(())
     }
 
-    fn focus(&self, tab: &str, leave: bool) -> Result<(), String> {
-        let Some(window) = self.window() else {
-            return self.open(vec![Place { path: tab.into(), line: None, column: 0, end: 0 }], leave);
+    fn focus(&self, target: &Target, tab: &str, leave: bool) -> Result<(), String> {
+        let Some(window) = &target.window else {
+            return self.open(target, vec![Place { path: tab.into(), line: None, column: 0, end: 0 }], leave);
         };
         if !window.state().tabs.iter().any(|open| open.id == tab) {
             return Err("That tab is closed already.".into());
         }
-        self.go(&window, "focus", json!({ "tab": tab }), leave)
+        self.go(window, "focus", json!({ "tab": tab }), leave)
     }
 
     /// When the user leaves for VS Code, nobody waits until it has opened the file.
@@ -358,8 +492,8 @@ impl Core {
         Ok(())
     }
 
-    fn close(&self, ids: &[String]) -> Result<(), String> {
-        let window = self.window().ok_or("Only the helper inside VS Code can close tabs, and it does not answer.")?;
+    fn close(&self, target: &Target, ids: &[String]) -> Result<(), String> {
+        let window = target.window.as_ref().ok_or("Only the helper inside VS Code can close tabs, and it does not answer.")?;
         if window.state().tabs.iter().any(|tab| tab.dirty && ids.contains(&tab.id)) {
             // VS Code asks whether to save, so it needs the screen and the keyboard.
             (self.ui)(Ui::Leave(Back::Code));
@@ -368,28 +502,27 @@ impl Core {
         window.ask("close", json!({ "tabs": ids }))
     }
 
-    fn create(&self, path: &str, directory: bool, open: bool, leave: bool) -> Result<(), String> {
-        let full = project::inside(&self.root()?, path)?;
+    fn create(&self, target: &Target, path: &str, directory: bool, open: bool, leave: bool) -> Result<(), String> {
+        let full = project::inside(&target.root, path)?;
         if full.exists() {
             return Err(format!("{path} is there already."));
         }
-        match self.window() {
+        match &target.window {
             Some(window) => window.ask("create", json!({ "path": full, "directory": directory }))?,
             None => project::create(&full, directory)?,
         }
         if open {
-            self.open(vec![Place { path: path.into(), line: None, column: 0, end: 0 }], leave)?;
+            self.open(target, vec![Place { path: path.into(), line: None, column: 0, end: 0 }], leave)?;
         }
         Ok(())
     }
 
-    fn remove(&self, paths: &[String]) -> Result<(), String> {
-        let root = self.root()?;
-        let full = paths.iter().map(|path| project::inside(&root, path)).collect::<Result<Vec<_>, _>>()?;
+    fn remove(&self, target: &Target, paths: &[String]) -> Result<(), String> {
+        let full = paths.iter().map(|path| project::inside(&target.root, path)).collect::<Result<Vec<_>, _>>()?;
         if full.is_empty() {
             return Ok(());
         }
-        match self.window() {
+        match &target.window {
             Some(window) => window.ask("remove", json!({ "paths": full })),
             None => win::recycle(self.overlay.get().copied().unwrap_or(0), &full),
         }
@@ -417,19 +550,24 @@ impl Core {
         })
     }
 
-    fn switch(&self, path: &Path) -> Result<(), String> {
-        if !path.is_dir() {
+    fn switch(&self, target: &Target, path: &Path, focus_only: bool) -> Result<(), String> {
+        // VS Code itself finds out about one in WSL, when it has started that.
+        if wsl::place(path).is_none() && !path.is_dir() {
             return Err(format!("{} is not there any more.", path.display()));
         }
         let settings = self.settings.lock().unwrap().clone();
-        let window = self.window();
-        let open = self.bridge.windows().iter().any(|w| w.state().folder.is_some_and(|f| win::same_path(&f, path)));
+        let window = &target.window;
+        let open = self.bridge.windows().into_iter().find(|w| w.folder().is_some_and(|f| win::same_path(&f, path)));
         win::let_others_focus();
-        if let Some(window) = window.as_ref().filter(|_| open) {
+        if let Some(other) = open {
             // VS Code goes to the window that has it.
-            window.tell("switch", json!({ "path": path, "newWindow": false }))?;
+            window.as_ref().unwrap_or(&other).tell("switch", json!({ "path": path, "newWindow": false }))?;
             (self.ui)(Ui::Leave(Back::Nowhere));
             return Ok(());
+        }
+        if focus_only {
+            // The user never saw the card about closing tabs and starting terminals.
+            return Err("That window just closed. Pick the project again to open it.".into());
         }
         if settings.clear_tabs {
             self.code()?.clear_tabs(path)?;
@@ -440,7 +578,7 @@ impl Core {
             (!commands.is_empty()).then(|| (path.to_owned(), commands, Instant::now()));
         let Some(window) = window else {
             let own = if settings.new_window { "--new-window" } else { "--reuse-window" };
-            return self.launch(vec![own.into(), path.into()]);
+            return self.launch(std::iter::once(own.into()).chain(folder_args(path)).collect());
         };
         window.tell("switch", json!({ "path": path, "newWindow": settings.new_window }))?;
         (self.ui)(Ui::Leave(if settings.new_window { Back::Nowhere } else { Back::Code }));
@@ -508,6 +646,14 @@ fn describe(tab: &Tab, root: Option<&Path>) -> Value {
     })
 }
 
+/// What a project says about itself: its README, or that it is in WSL, which sleeps.
+fn about(project: &Path) -> Value {
+    match wsl::asleep(project) {
+        Some(distro) => json!({ "asleep": distro }),
+        None => json!({ "readme": preview::readme(project) }),
+    }
+}
+
 struct Owner(isize);
 
 mod handles {
@@ -530,6 +676,56 @@ mod handles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reconnecting_helper_keeps_the_right_project_and_tabs() {
+        use std::io::Write;
+        let home = std::env::temp_dir().join(format!("enderpearl-live-{}", std::process::id()));
+        let (first, second) = (home.join("first"), home.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        let core = Core::new(home.clone(), Settings::default(), move |event| {
+            if let Ui::Script(script) = event {
+                let _ = send.send(script);
+            }
+        });
+        core.listen().unwrap();
+        core.session.lock().unwrap().visible = true;
+        let connect = || {
+            let pipe = format!(r"\\.\pipe\{}", helper::pipe_name(&home));
+            std::fs::OpenOptions::new().read(true).write(true).open(pipe).unwrap()
+        };
+        let report = |pipe: &mut std::fs::File, folder: &Path, id: &str| {
+            writeln!(pipe, "{}", json!({ "state": { "folder": folder, "tabs": [{ "id": id }] } })).unwrap();
+        };
+        let next = || {
+            let script = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            let data = script.strip_prefix("ender.emit(\"state\", ").unwrap().strip_suffix(')').unwrap();
+            serde_json::from_str::<Value>(data).unwrap()
+        };
+        let mut old = connect();
+        report(&mut old, &first, "a");
+        assert_eq!(next()["project"]["path"], json!(first));
+        let mut new = connect();
+        report(&mut new, &first, "b");
+        assert_eq!(next()["tabs"][0]["id"], "a");
+        drop(old);
+        let live = next();
+        assert_eq!(live["code"], "live");
+        assert_eq!(live["tabs"][0]["id"], "b");
+        report(&mut new, &second, "c");
+        let changed = next();
+        assert_eq!(changed["project"]["path"], json!(second));
+        assert_eq!(changed["openFolders"], json!([second]));
+        assert!(core.target(first.to_str()).is_err());
+        let target = core.target(second.to_str()).unwrap();
+        assert!(core.switch(&target, &first, true).unwrap_err().contains("closed"));
+        assert!(core.session.lock().unwrap().pending.is_none());
+        core.end();
+        drop(new);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn the_open_project_is_found_in_the_list() {

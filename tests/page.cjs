@@ -7,7 +7,7 @@ const { join, extname } = require('node:path');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.woff2': 'font/woff2' };
 const FILES = [
   'README.md', 'Cargo.toml', '.gitignore', 'src/main.rs', 'src/core.rs', 'src/net/pipe.rs', 'src/net/http.rs', 'src/net/README.md',
-  'ui/app.js', 'ui/style.css', 'ui/skin/core.js', 'ui/skin/theme.css', 'docs/guide.md', 'docs/img/one.png', 'docs/img/two.png',
+  'ui/app.js', 'ui/style.css', 'ui/kit/core.js', 'ui/kit/theme.css', 'docs/guide.md', 'docs/img/one.png', 'docs/img/two.png',
   ...Array.from({ length: 40 }, (_, i) => 'data/part' + i + '.json'),
 ];
 const tab = (path, more) => ({ id: 'file:///f%3A/beacon/' + path, label: path.split('/').at(-1), file: 'F:\\beacon\\' + path.replaceAll('/', '\\'), active: false, dirty: false, inside: true, path, ...more });
@@ -19,8 +19,28 @@ const STATE = {
     { id: 'tab:Settings', label: 'Settings', file: null, active: false, dirty: false, inside: false, path: null }],
   recents: [project('F:\\beacon', { open: true }), project('F:\\google_demo', { open: true }), project('F:\\excalidraw'), project('F:\\SpecAdapt'),
     project('C:\\Users\\me\\Documents\\writing'), project('F:\\notebook'), project('F:\\wizard_cli')],
-  settings: { hotkey: 'Alt+E', agents: ['claude', 'codex', 'agy'].map(name => ({ name, command: name, on: name === 'claude' })), clearTabs: true, newWindow: false },
+  settings: { hotkey: 'Alt+E', agents: ['claude', 'codex', 'agy'].map(name => ({ name, command: name, on: name === 'claude' })),
+    git: [{ name: 'Windows', command: 'git', on: false }, { name: 'WSL', command: 'wsl git', on: false }], clearTabs: true, newWindow: false },
 };
+const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#87a9ff"/></svg>';
+const README = `<!-- a note -->
+[![build](https://x/badge.svg)](https://x)
+
+# Beacon
+
+A *small* program that **finds** the [nearest](https://x) \`pipe\`.
+
+- Starts with Windows
+- Needs no <b>settings</b>
+
+Start it with:
+
+    cargo run
+
+| Key | What it does |
+|---|---|
+| Alt+B | Shows it |
+`;
 
 const OLDER = [project('F:\\old\\wiz_tree'), project('F:\\google\\notes')];
 
@@ -32,12 +52,26 @@ module.exports = async function page({ width = 1440, height = 824, state = {}, f
   view.on('console', message => message.type() === 'error' && errors.push(Error(message.text())));
   await view.route('http://ender.localhost/**', route => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/preview') return route.fulfill({ body: PICTURE, contentType: 'image/svg+xml' });
     route.fulfill({ body: readFileSync(join(__dirname, '../ui', path)), contentType: TYPES[extname(path)] });
   });
-  await view.addInitScript(({ files, folders, projects }) => {
+  await view.addInitScript(({ files, folders, projects, readme, saved }) => {
     window.asked = [];
+    // How it stands with the gits as they were saved last. scans: what is known of each command.
+    window.scans = {};
+    const gits = () => (asked.findLast(([name]) => name === 'settings')?.[1].git ?? saved)
+      .map(({ command, on }) => ({ command, on, wsl: command.startsWith('wsl'), count: 0, scanned: false, busy: false, error: null, ...scans[command] }));
     window.answers = {
-      projects: () => projects,
+      projects: () => ({ list: projects, git: gits() }),
+      fresh: () => false,
+      about: ({ path }) => ({ readme: path === 'F:\\beacon' ? readme : null }),
+      commits: ({ path }) => (path.includes('excalidraw') ? [
+        { id: '1f2e3d4', who: 'Kim', when: '2 days ago', what: 'Draw the arrows first' }, { id: '5a6b7c8', who: 'Lee', when: '3 weeks ago', what: 'First version' },
+      ] : Promise.reject(Error('fatal: not a git repository (or any of the parent directories): .git'))),
+      preview: ({ path, line = 1 }) => (path.endsWith('.png') ? { picture: true } : {
+        from: Math.max(1, line - 80), more: true,
+        lines: Array.from({ length: 200 }, (_, i) => (i + Math.max(1, line - 80) === line ? 'let pipe = Pipe::accept(&name, true)?;' : '// ' + path)),
+      }),
       tree: () => ({ root: 'beacon', stamp: 's' + files.length, files, folders }),
       search: ({ serial, query }) => {
         if (query) setTimeout(() => ender.emit('hits', window.hits(serial, query)), 5);
@@ -54,7 +88,7 @@ module.exports = async function page({ width = 1440, height = 824, state = {}, f
       await 0;
       try { ender.reply(id, true, (await answers[name]?.(args)) ?? true); } catch (error) { ender.reply(id, false, error.message); }
     } };
-  }, { files, folders, projects: [...STATE.recents, ...OLDER] });
+  }, { files, folders, projects: [...STATE.recents, ...OLDER], readme: README, saved: STATE.settings.git });
   await view.goto('http://ender.localhost/index.html');
   const all = { ...STATE, ...state };
   const open = () => view.evaluate(state => ender.emit('open', state), all);

@@ -10,15 +10,18 @@ pub struct Settings {
     /// Opens enderpearl from anywhere. Read at the start only.
     pub hotkey: String,
     /// What the switch card offers to start in the terminal, typed there as it stands here.
-    pub agents: Vec<Agent>,
+    pub agents: Vec<Program>,
+    /// The gits of this computer. A search of the projects goes through the repositories of those that
+    /// are on. None is at first: a scan takes time, and one in WSL memory, too.
+    pub git: Vec<Program>,
     /// Whether a project opens without the tabs it had the last time.
     pub clear_tabs: bool,
     pub new_window: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Agent {
-    /// The label on the switch card. Empty: the card names it after the program that it starts.
+pub struct Program {
+    /// The label on its card. Empty: the card names it after the program that it starts.
     #[serde(default)]
     pub name: String,
     pub command: String,
@@ -28,8 +31,14 @@ pub struct Agent {
 
 impl Default for Settings {
     fn default() -> Settings {
-        let agents = ["claude", "codex", "agy"].map(|command| Agent { name: command.into(), command: command.into(), on: false });
-        Settings { hotkey: "Alt+E".into(), agents: agents.into(), clear_tabs: true, new_window: false }
+        let off = |(name, command): (&str, &str)| Program { name: name.into(), command: command.into(), on: false };
+        Settings {
+            hotkey: "Alt+E".into(),
+            agents: [("claude", "claude"), ("codex", "codex"), ("agy", "agy")].map(off).into(),
+            git: [("Windows", "git"), ("WSL", "wsl git")].map(off).into(),
+            clear_tabs: true,
+            new_window: false,
+        }
     }
 }
 
@@ -80,7 +89,9 @@ mod tests {
         let home = std::env::temp_dir().join(format!("enderpearl-settings-{}", std::process::id()));
         assert_eq!(Settings::load(&home), (Settings::default(), None));
         let mut settings = Settings::default();
-        settings.agents.push(Agent { name: "again".into(), command: "claude --resume".into(), on: true });
+        settings.agents.push(Program { name: "again".into(), command: "claude --resume".into(), on: true });
+        settings.save(&home).unwrap();
+        settings.git[1].on = true;
         settings.save(&home).unwrap();
         assert_eq!(Settings::load(&home).0, settings);
         std::fs::write(file(&home), r#"{"clearTabs": false}"#).unwrap();

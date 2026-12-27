@@ -4,7 +4,6 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -26,32 +25,49 @@ pub struct Query {
 }
 
 #[derive(Default)]
-pub struct Search {
-    /// The search that counts. An older one stops.
-    latest: AtomicU64,
-    running: Mutex<Option<Child>>,
+pub struct Search(Mutex<Running>);
+
+#[derive(Default)]
+struct Running {
+    serial: u64,
+    stopped: bool,
+    child: Option<Child>,
 }
 
 impl Search {
     pub fn stop(&self) {
-        self.latest.store(0, Ordering::SeqCst);
-        self.replace(None);
+        let mut running = self.0.lock().unwrap();
+        running.stopped = true;
+        let child = running.child.take();
+        drop(running);
+        Self::finish(child);
     }
 
-    fn replace(&self, next: Option<Child>) {
-        let before = std::mem::replace(&mut *self.running.lock().unwrap(), next);
-        if let Some(mut child) = before {
+    fn finish(child: Option<Child>) {
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 
+    // Requests run on separate threads. Even starting ripgrep can finish out of order.
+    pub fn cancel_older(&self, serial: u64) -> bool {
+        let mut running = self.0.lock().unwrap();
+        if serial <= running.serial {
+            return false;
+        }
+        running.serial = serial;
+        running.stopped = false;
+        let child = running.child.take();
+        drop(running);
+        Self::finish(child);
+        true
+    }
+
     /// Runs one search to its end, and stops the one before it. `found` gets the results.
     pub fn run(&self, ripgrep: &Path, root: &Path, excludes: &[String], q: &Query, found: impl Fn(Value)) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
-        self.latest.store(q.serial, Ordering::SeqCst);
-        if q.query.trim().is_empty() {
-            self.replace(None);
+        if !self.cancel_older(q.serial) || q.query.trim().is_empty() {
             return Ok(());
         }
         let mut command = Command::new(ripgrep);
@@ -65,9 +81,19 @@ impl Search {
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|e| format!("The search did not start: {e}"))?;
         let (output, mut errors) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        self.replace(Some(child));
+        let mut running = self.0.lock().unwrap();
+        if running.serial != q.serial || running.stopped {
+            drop(running);
+            Self::finish(Some(child));
+            return Ok(());
+        }
+        running.child = Some(child);
+        drop(running);
 
-        let current = || self.latest.load(Ordering::SeqCst) == q.serial;
+        let current = || {
+            let running = self.0.lock().unwrap();
+            running.serial == q.serial && running.child.is_some()
+        };
         let (mut batch, mut matches, mut total, mut sent) = (Vec::new(), Vec::new(), 0, Instant::now());
         for line in BufReader::new(output).lines() {
             let Ok(line) = line else { break };
@@ -96,15 +122,19 @@ impl Search {
                 break;
             }
         }
-        if !current() {
+        let mut running = self.0.lock().unwrap();
+        if running.serial != q.serial || running.child.is_none() {
             return Ok(());
         }
+        let mut child = running.child.take().unwrap();
+        drop(running);
         let limited = total >= MAX_MATCHES;
         if limited {
-            self.replace(None);
+            let _ = child.kill();
         }
         let mut problem = String::new();
         let _ = errors.read_to_string(&mut problem);
+        let _ = child.wait();
         if total == 0 && !problem.trim().is_empty() {
             // Of a wrong regular expression, the last line says what is wrong.
             return Err(problem.trim().lines().last().unwrap_or_default().trim_start_matches("rg: ").to_owned());
@@ -147,6 +177,16 @@ fn preview(data: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_request_cannot_cancel_a_newer_search() {
+        let search = Search::default();
+        assert!(search.cancel_older(3));
+        assert!(!search.cancel_older(2));
+        search.stop();
+        assert!(!search.cancel_older(1));
+        assert!(search.cancel_older(4));
+    }
 
     fn line(text: &str, start: usize, end: usize) -> Value {
         preview(&json!({ "line_number": 7, "lines": { "text": text }, "submatches": [{ "start": start, "end": end }] })).unwrap()
