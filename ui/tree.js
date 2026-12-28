@@ -117,7 +117,7 @@
         line.classList.toggle('some', !on && n > 0);
       } else {
         line.classList.add('leaf');
-        line.append(icon('file'));
+        line.append(icon(r.icon || 'file'));
         on = selected.has(r.path) || !!drag?.preview?.has(r.path);
       }
       line.setAttribute('aria-selected', on);

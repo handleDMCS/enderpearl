@@ -1,5 +1,5 @@
-// The files open in VS Code, as a small tree: just these files and their folders. What is
-// selected here is closed, so the selection is red.
+// The files open in VS Code, as a small tree: just these files and their folders. A tab that shows no
+// file, such as the Welcome page, is in no folder. What is selected here is closed, so the selection is red.
 //
 //   const rail = ui.mount('tabs', host, { call, notify, look, claim, above })
 //     look(target, mouse) - what the user is on, for the preview (preview.js)
@@ -12,7 +12,7 @@
 (() => {
   const model = globalThis.Pearl.model;
   const { el, icon, button, define, mount } = globalThis.Pearl.ui;
-  const ELSEWHERE = '…'; // the folder for tabs that show no file of this project
+  const ELSEWHERE = '…'; // the folder for files that are not of this project
 
   const css = `
   @scope (.ui-tabs) {
@@ -94,11 +94,12 @@
 
     function refresh() {
       const open = path => !folded.has(path);
-      const rows = model.rows(model.build([...byPath.keys()].filter(path => !path.startsWith(ELSEWHERE + '/'))), '', open);
-      const others = [...byPath].filter(([path]) => path.startsWith(ELSEWHERE + '/'));
+      const all = [...byPath], others = all.filter(([, tab]) => !tab.inside && tab.file);
+      const rows = model.rows(model.build(all.filter(([, tab]) => tab.inside).map(([path]) => path)), '', open);
+      for (const [path, tab] of all) if (!tab.inside && !tab.file) rows.push({ name: tab.label, path, title: tab.label, depth: 0, directory: false, icon: 'page' });
       if (others.length) {
         rows.push({ name: 'Elsewhere', path: ELSEWHERE, title: 'Not files of this project', depth: 0, directory: true, open: open(ELSEWHERE) });
-        if (open(ELSEWHERE)) for (const [path, tab] of others) rows.push({ name: tab.label, path, title: tab.file || tab.label, depth: 1, directory: false });
+        if (open(ELSEWHERE)) for (const [path, tab] of others) rows.push({ name: tab.label, path, title: tab.file, depth: 1, directory: false });
       }
       tree.show(rows, { keep: true, text: state.project ? 'No open tabs.' : 'Pick a project from the menu above (↑).' });
       summary();
@@ -164,7 +165,7 @@
       update(next) {
         state = next;
         // An earlier tab can disappear while this one is selected.
-        byPath = new Map(next.tabs.map(tab => [tab.inside ? tab.path : ELSEWHERE + '/' + encodeURIComponent(tab.id), tab]));
+        byPath = new Map(next.tabs.map(tab => [tab.inside ? tab.path : ELSEWHERE + (tab.file ? '/' : '') + encodeURIComponent(tab.id), tab]));
         tree.selection.retain(new Set(byPath.keys()));
         refresh();
       },

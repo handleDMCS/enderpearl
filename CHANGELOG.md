@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Fixed: "Close all open tabs" did nothing in a project that VS Code had open before, since it was started
+- Agents that start after a switch take the place of the terminals that VS Code brings back from the last session. Those stayed beside them, empty
+- A tab that shows no file, such as the Welcome page or the settings, is a row of its own in the open tabs, with an icon of its own. It looked like a file in a folder "Elsewhere", which now has only files from outside of the project
+- With no tab open in VS Code, or VS Code closed, Alt+E begins in the projects, not in the search of paths. Tab or Esc goes to the search
+- Agents start seconds earlier after a switch: the helper starts them while it loads, and no longer waits for the other extensions of VS Code
 - New projects: type a name in the project picker, or take "New project…". One card asks for the folder, `git init`, a README, the agents and the window, and then makes and opens it. Not in WSL for now
 - Fixed stale tabs after a VS Code helper reconnect and stale open-window status in the project picker
 - The switch card follows terminal and unsaved tab changes and waits for the latest settings before switching

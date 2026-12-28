@@ -169,7 +169,7 @@ test('the matches in a file fold, and many of them are folded at the start', () 
 }));
 
 test('the open tabs: go to one, close one, close several, and Ctrl+Z opens them again', () => on({}, async ({ view, row, names, last, key, marquee, open, state }) => {
-  assert.deepEqual(await names('nav'), ['src', 'net', 'pipe.rs', 'main.rs', 'README.md', 'Elsewhere', 'Settings']);
+  assert.deepEqual(await names('nav'), ['src', 'net', 'pipe.rs', 'main.rs', 'README.md', 'Settings']);
   await row('main.rs', 'nav').click();
   assert.deepEqual(await last('focus'), { tab: state.tabs[0].id, leave: false });
   await row('README.md', 'nav').hover();
@@ -236,6 +236,30 @@ test('the matches are listed under the search, the best first, while the cursor 
   await row('core.rs').click();
   assert.equal(await view.locator('.completions').isVisible(), false, 'it does not cover the tabs');
 }));
+
+test('with no tab open in VS Code the keyboard begins in the projects, and Tab or Esc goes on to the search', async () => {
+  for (const state of [{ tabs: [] }, { code: 'closed' }]) {
+    await on({ state }, async ({ view, key, count, open }) => {
+      assert.equal(await at(view), 'google_demo', 'the one before is lit, as after ↑');
+      assert.equal(await view.locator('.recents').isVisible(), true);
+      await key('Tab');
+      assert.equal(await at(view), 'SEARCH');
+      await open();
+      await key('Escape');
+      assert.deepEqual([await at(view), await count('leave')], ['SEARCH', 0]);
+      await open();
+      await view.keyboard.type('exca');
+      assert.equal(await view.locator('.current input').inputValue(), 'exca', 'every letter lands there');
+      await key('Control+f');
+      assert.equal(await at(view), 'SEARCH');
+    });
+  }
+  await on({}, async ({ view }) => {
+    assert.equal(await at(view), 'SEARCH');
+    await view.evaluate(() => ender.emit('state', { tabs: [] }));
+    assert.equal(await at(view), 'SEARCH', 'closing the last tab does not move the keyboard');
+  });
+});
 
 test('↓ in the empty search goes to the open tabs, and ↑ back', () => on({}, async ({ view, key, last, state }) => {
   await key('ArrowDown', 'ArrowDown', 'ArrowDown', 'Control+Enter');
@@ -663,8 +687,22 @@ test('switching the workspace drops the old listing, selection and pending searc
   assert.equal(await count('open'), 0);
 }));
 
+test('a tab without a file is a row of its own, in no folder, and Elsewhere is for files', () => on({}, async ({ view, row, key, last, names, state }) => {
+  const welcome = { ...state.tabs[3], id: 'tab:Welcome', label: 'Welcome' };
+  const look = () => row('Welcome', 'nav').evaluate(line => [line.style.paddingLeft, line.querySelector('path').getAttribute('d') === Pearl.ui.icons.page]);
+  await view.evaluate(tabs => ender.emit('state', { tabs }), [welcome]);
+  assert.deepEqual([await names('nav'), await look()], [['Welcome'], ['6px', true]]);
+  await view.evaluate(tabs => ender.emit('state', { tabs }), [welcome, { ...welcome, id: 'x', label: 'notes.txt', file: 'C:\\notes.txt' }, state.tabs[0]]);
+  assert.deepEqual([await names('nav'), await look()], [['src', 'main.rs', 'Welcome', 'Elsewhere', 'notes.txt'], ['6px', true]]);
+  await row('Elsewhere', 'nav').click({ modifiers: ['Control'] });
+  await key('Enter');
+  assert.deepEqual(await last('close'), { tabs: ['x'] }, 'the folder has only the file');
+  await row('Welcome', 'nav').click();
+  assert.deepEqual(await last('focus'), { tab: 'tab:Welcome', leave: false });
+}));
+
 test('a tab selected under Elsewhere keeps its identity when another tab closes', () => on({}, async ({ view, row, key, last, state }) => {
-  const others = ['one', 'two', 'three'].map(label => ({ ...state.tabs[3], id: 'tab:' + label, label }));
+  const others = ['one', 'two', 'three'].map(label => ({ ...state.tabs[3], id: 'tab:' + label, label, file: 'C:\\' + label }));
   await view.evaluate(tabs => ender.emit('state', { tabs }), others);
   await row('two', 'nav').click({ modifiers: ['Control'] });
   await view.evaluate(tabs => ender.emit('state', { tabs }), others.slice(1));

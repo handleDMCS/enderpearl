@@ -1,14 +1,18 @@
 //! Packs helper/ as a VS Code extension and installs it, once per version. That is the version in
 //! helper/package.json, not enderpearl's own: after an update VS Code asks to restart its extensions.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::vscode::VsCode;
 
 const MANIFEST: &str = include_str!("../helper/package.json");
 const CODE: &str = include_str!("../helper/extension.js");
+
+/// What was left counts only if the project opens within this time. Later, a switch was given up.
+const SWITCH: Duration = Duration::from_secs(120);
 
 /// The name of the pipe. A test with a home of its own gets a pipe of its own.
 pub fn pipe_name(home: &Path) -> String {
@@ -16,6 +20,26 @@ pub fn pipe_name(home: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     crate::win::plain(home).hash(&mut hasher);
     format!("enderpearl-{:016x}", hasher.finish())
+}
+
+fn start_file(home: &Path) -> PathBuf {
+    home.join("start.json")
+}
+
+/// What the helper of this project types into terminals when its window opens, and whether it closes the
+/// tabs first. It is a file, because that is there as soon as the helper loads: an answer over the pipe
+/// comes seconds later, after the other extensions. Nothing to do: what was left for another project is
+/// taken back.
+pub fn leave(home: &Path, folder: &Path, commands: &[String], clear: bool) -> Result<(), String> {
+    let file = start_file(home);
+    let done = if commands.is_empty() && !clear {
+        std::fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    } else {
+        let until = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default() + SWITCH;
+        let text = json!({ "folder": folder, "commands": commands, "clear": clear, "until": until.as_millis() as u64 }).to_string();
+        std::fs::create_dir_all(home).and_then(|()| std::fs::write(&file, text))
+    };
+    done.map_err(|e| format!("The switch could not be prepared: {e}"))
 }
 
 /// Installs the helper, unless this version was installed before: a user who removes it in VS Code
@@ -28,7 +52,7 @@ pub fn install(code: &VsCode, home: &Path, again: bool) -> Result<bool, String> 
         return Ok(false);
     }
     let vsix = home.join("enderpearl-helper.vsix");
-    manifest["enderpearl"]["pipe"] = pipe_name(home).into();
+    manifest["enderpearl"] = json!({ "pipe": pipe_name(home), "start": start_file(home) });
     let files = [("extension/package.json", manifest.to_string()), ("extension/extension.js", CODE.to_owned())];
     std::fs::create_dir_all(home).and_then(|()| std::fs::write(&vsix, zip(&files))).map_err(|e| e.to_string())?;
     // VS Code's command line can crash at its end, after it has installed the helper.
@@ -80,6 +104,25 @@ mod tests {
     #[test]
     fn the_checksum_is_the_one_of_zip() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn what_to_do_is_left_for_one_project_and_taken_back() {
+        let home = std::env::temp_dir().join(format!("enderpearl-start-{}", std::process::id()));
+        let project = Path::new(r"F:\Dự án");
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(start_file(&home)).unwrap()).unwrap();
+        leave(&home, project, &[], false).unwrap();
+        leave(&home, project, &["claude".into(), "codex \"a b\"".into()], false).unwrap();
+        let left = read();
+        assert_eq!((&left["folder"], &left["commands"]), (&json!(project), &json!(["claude", "codex \"a b\""])));
+        assert_eq!(left["clear"], false);
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!((now..=now + 120_000).contains(&left["until"].as_u64().unwrap()));
+        leave(&home, project, &[], true).unwrap();
+        assert_eq!((&read()["commands"], &read()["clear"]), (&json!([]), &json!(true)), "only the tabs");
+        leave(&home, project, &[], false).unwrap();
+        assert!(!start_file(&home).exists());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     /// Windows' own tar reads .zip files too.

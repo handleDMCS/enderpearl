@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use notify::RecommendedWatcher;
 use serde::Deserialize;
@@ -17,9 +17,6 @@ use crate::search::{Query, Search};
 use crate::settings::{self, Settings};
 use crate::vscode::{Tab, VsCode, folder_args};
 use crate::{helper, project, win, wsl};
-
-/// Agents start only if the project opens within this time. Later, a switch was given up.
-const SWITCH: Duration = Duration::from_secs(120);
 
 /// How many recent projects there are to pick from. A search finds the older ones too.
 const RECENT: usize = 10;
@@ -66,8 +63,6 @@ struct Session {
     revision: u64,
     open: Vec<PathBuf>,
     watcher: Option<RecommendedWatcher>,
-    /// What to type into terminals once this project has opened.
-    pending: Option<(PathBuf, Vec<String>, Instant)>,
 }
 
 pub struct Core {
@@ -238,14 +233,6 @@ impl Core {
                 let mut session = self.session.lock().unwrap();
                 let folder = window.folder();
                 let here = |other: &Path| folder.as_deref().is_some_and(|f| win::same_path(f, other));
-                if new && session.pending.as_ref().is_some_and(|(path, ..)| here(path)) {
-                    let (_, commands, since) = session.pending.take().unwrap();
-                    if since.elapsed() < SWITCH {
-                        let window = window.clone();
-                        // Waits for the user to trust the project, so nobody waits for the answer.
-                        std::thread::spawn(move || window.tell("run", json!({ "commands": commands })));
-                    }
-                }
                 if !session.visible {
                     return;
                 }
@@ -596,13 +583,10 @@ impl Core {
             // The user never saw the card about closing tabs and starting terminals.
             return Err("That window just closed. Pick the project again to open it.".into());
         }
-        if settings.clear_tabs {
-            self.code()?.clear_tabs(path)?;
-        }
+        let clear = settings.clear_tabs && self.code()?.clear_tabs(path)?;
         let commands: Vec<String> =
             settings.agents.iter().filter(|a| a.on).map(|a| a.command.trim().to_owned()).filter(|c| !c.is_empty()).collect();
-        self.session.lock().unwrap().pending =
-            (!commands.is_empty()).then(|| (path.to_owned(), commands, Instant::now()));
+        helper::leave(&self.home, path, &commands, clear)?;
         let Some(window) = window else {
             let own = if settings.new_window { "--new-window" } else { "--reuse-window" };
             return self.launch(std::iter::once(own.into()).chain(folder_args(path)).collect());
@@ -757,7 +741,16 @@ mod tests {
         assert!(core.target(first.to_str()).is_err());
         let target = core.target(second.to_str()).unwrap();
         assert!(core.switch(&target, &first, true).unwrap_err().contains("closed"));
-        assert!(core.session.lock().unwrap().pending.is_none());
+        let left = home.join("start.json");
+        assert!(!left.exists());
+        // What was ticked waits for the helper of the project before the window is told to switch.
+        *core.settings.lock().unwrap() = Settings { clear_tabs: false, ..Settings::default() };
+        core.settings.lock().unwrap().agents[0].on = true;
+        core.switch(&target, &first, false).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&left).unwrap()).unwrap()["commands"], json!(["claude"]));
+        core.settings.lock().unwrap().agents[0].on = false;
+        core.switch(&target, &first, false).unwrap();
+        assert!(!left.exists(), "nothing is ticked any more");
         core.end();
         drop(new);
         std::fs::remove_dir_all(home).unwrap();

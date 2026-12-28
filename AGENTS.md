@@ -52,6 +52,7 @@ The owner chose these. Ask before changing one.
   or while the search has text. It steps back to the empty search first, and closes from there.
 - What only informs has no line of its own at the bottom: how VS Code is stands in the project card, and the
   numbers of files and of what is selected in the title bars of the two lists.
+- The keyboard begins in the search, or in the projects while VS Code is closed or has no tab open, as if Tab had gone there.
 - Tab in the empty search goes to the projects, as ↑ does. Tab there goes back, but only if the user did
   nothing in between.
 - Ctrl+F searches in files. Ctrl+Shift+F is not used. The lines that it finds are in the list under the
@@ -77,6 +78,10 @@ The owner chose these. Ask before changing one.
 - **Colours come from `ui/theme.css`**, each with a light and a dark value.
 - **After a change in `helper/`, raise the version in `helper/package.json`**, or the new helper is
   not installed.
+- **What starts after a switch starts while `helper/extension.js` loads**, from the file that `helper::leave` writes. Do not
+  move it to `activate()` or to the pipe: VS Code runs other extensions before those, for seconds.
+- **What VS Code keeps on disk about a project may not be what it goes by.** While it runs, it has the state of every
+  project that it opened in memory, and does not see a change on the disk. The helper has to do it there too.
 - **The overlay must work without the helper**, read only where it has to be.
 - **A key that is new, or does something else now, is told in `keys()`** of the same component, beside the code
   that handles it. For Esc, that is the `what` of `onEscape()`.

@@ -1,13 +1,16 @@
 // The part of enderpearl that runs inside VS Code: one per window. It tells the app
 // which project, tabs and terminals the window has, and does what the app asks through
 // VS Code's own API. No interface, no settings, and nothing happens while the app is off.
+const { readFileSync, unlinkSync } = require('node:fs');
 const net = require('node:net');
 const vscode = require('vscode');
 const manifest = require('./package.json');
 
 const { window, workspace, commands, Uri } = vscode;
 const PIPE = '\\\\.\\pipe\\' + manifest.enderpearl.pipe;
+const START = manifest.enderpearl.start; // the file with what to do in a project that opens, see due()
 const RETRY = 2000; // ms between looks for the app
+const RESTORE = 10_000; // ms in which VS Code can still bring terminals back, see start()
 const GROUPS = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth'];
 
 let socket = null, timer = null, soon = null, ended = false;
@@ -36,11 +39,12 @@ function idOf(tab) {
   return (tab.input.modified ? 'diff:' : '') + uri.toString();
 }
 
+const folder = () => workspace.workspaceFolders?.map(({ uri }) => toPath(uri)).find(Boolean) ?? null;
+
 function state() {
-  const folder = workspace.workspaceFolders?.map(({ uri }) => toPath(uri)).find(Boolean);
   return {
     version: manifest.version,
-    folder: folder ?? null,
+    folder: folder(),
     focused: window.state.focused,
     tabs: tabs().map(tab => {
       const uri = uriOf(tab);
@@ -101,20 +105,59 @@ const todo = {
   forget: ({ path }) => commands.executeCommand('vscode.removeFromRecentlyOpened', toRemote(path).toString()),
   switch: ({ path, newWindow }) =>
     commands.executeCommand('vscode.openFolder', toRemote(path), newWindow ? { forceNewWindow: true } : { forceReuseWindow: true }),
-  // Types each command into a terminal of its own. Not before the user trusts the project.
-  async run({ commands: lines }) {
-    if (!workspace.isTrusted) {
-      await new Promise(resolve => {
-        const wait = workspace.onDidGrantWorkspaceTrust(() => { wait.dispose(); resolve(); });
-      });
-    }
-    for (const line of lines) {
-      const terminal = window.createTerminal();
-      terminal.show();
-      terminal.sendText(line);
-    }
-  },
 };
+
+// Types each command into a terminal of its own. Not before the user trusts the project.
+function start(lines) {
+  const type = () => lines.map(line => {
+    const terminal = window.createTerminal();
+    terminal.show();
+    terminal.sendText(line);
+    return terminal;
+  });
+  if (!workspace.isTrusted) {
+    const wait = workspace.onDidGrantWorkspaceTrust(() => {
+      wait.dispose();
+      type();
+    });
+    return;
+  }
+  // VS Code brings back the terminals of the last session, with their text but not what ran in them, or
+  // opens an empty one for its panel. The new ones take their place. One that an extension or a task
+  // has made was given a name, and stays.
+  const given = terminal => terminal.creationOptions.name;
+  const old = window.terminals.filter(terminal => !given(terminal));
+  const ours = type();
+  for (const terminal of old) terminal.dispose();
+  // Some come back only now. They have their title as they open. One that the user opens has none yet.
+  const late = window.onDidOpenTerminal(terminal => {
+    if (terminal.name && !given(terminal) && !ours.includes(terminal)) terminal.dispose();
+  });
+  setTimeout(() => late.dispose(), RESTORE);
+}
+
+// Closes the tabs that this project had, but no unsaved file. The app takes them off the disk before the
+// switch, but VS Code has them in its memory if it had this project open since it started.
+function clear() {
+  const { tabGroups } = window;
+  const close = () => tabGroups.close(tabs().filter(tab => !tab.isDirty), true);
+  if (tabGroups.all.length) return close();
+  const wait = tabGroups.onDidChangeTabGroups(() => { // VS Code tells of all of them at once
+    wait.dispose();
+    close();
+  });
+}
+
+// What the app has left for this project, when the user switched to it.
+function due() {
+  try {
+    const { folder: wanted, until, ...left } = JSON.parse(readFileSync(START, 'utf8'));
+    const plain = path => path?.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
+    if (Date.now() > until || plain(wanted) !== plain(folder())) return null;
+    unlinkSync(START); // so it starts once
+    return left;
+  } catch { return null; } // nothing is left for any project
+}
 
 async function receive(line, { id, name, args }) {
   try {
@@ -147,6 +190,13 @@ function connect() {
     if (!ended) timer = setTimeout(connect, RETRY);
   });
 }
+
+// Here, while VS Code loads this file, and not in activate() or when the app asks: each of those waits
+// for the other extensions that load now, which takes seconds. A terminal needs none of them.
+// For the same reason package.json names two events that come before "*".
+const left = due();
+if (left?.clear) clear();
+if (left?.commands.length) start(left.commands);
 
 exports.activate = context => {
   context.subscriptions.push(

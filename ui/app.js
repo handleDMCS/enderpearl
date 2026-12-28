@@ -156,6 +156,13 @@
     else repository.focus();
   }
 
+  // Where the keyboard begins: in the search, or in the projects while VS Code has no tab open. From
+  // there Tab goes to the search.
+  function begin() {
+    search.focus();
+    if (state.code === 'closed' || !state.tabs.length) projects.open(true);
+  }
+
   function open(next) {
     session++;
     clearTimeout(closing);
@@ -180,7 +187,7 @@
     }
     void page.offsetWidth; // apply the starting styles before animating
     body.dataset.open = '';
-    search.focus();
+    begin();
   }
   // Cards and menus that were open when enderpearl was left.
   function escapeAll() {
@@ -280,7 +287,7 @@
         preview.open(state);
         tabs.open(state);
         repository.open(state);
-        search.focus();
+        begin();
       } else if (tabsChanged) {
         preview.update(state);
         tabs.update(state);

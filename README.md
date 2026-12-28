@@ -9,7 +9,7 @@ Install or update: `install.cmd`. To start it with Windows, tick "Start when I s
 
 | Key | What it does |
 |---|---|
-| Alt+E | Open, from any program. Again: close |
+| Alt+E | Open, from any program. Again: close. The keyboard is in the search of paths, or in the recent projects while VS Code is closed or has no tab open. Tab goes from there to the search |
 | Esc | One step back. What is open closes: a card, a question, a menu, a marquee being drawn. Then the selection ends and the keyboard goes back to the search. In the search it empties the text, which Ctrl+Z brings back. From the empty search, Esc closes enderpearl |
 | type | Search paths. The matches are listed under the field, the best first, and stand in the repository as a tree. Tab completes, Enter opens and leaves, Ctrl+Enter opens and stays |
 | Ctrl+F | Search in all files, with VS Code's own ripgrep and its exclude settings. Ctrl+P: back to paths. The lines are listed under the field, and the repository shows the files that have them. The lines of a file fold: click its arrow, or ← → once ↓ has gone to a row. More than 10 are folded at the start |
@@ -67,12 +67,17 @@ works. A label can be changed in settings.json (`name`).
 
 - Switching in the same window ends the terminals of that window, as VS Code always does. The card says so.
 - Files with unsaved changes are never dropped: VS Code asks about them before it leaves a project.
+- "Close all open tabs" closes everything that the project had open, the Welcome page too, but no unsaved file. If VS Code
+  had the project open before, since it was started, you can see the tabs for a moment before the helper closes them.
 - A project that is open in another window is gone to, without the card.
 - If that window closes just as you pick it, pick the project again to see the switch card.
 - The warning about terminals and unsaved tabs follows changes in VS Code while the card is open.
 - A folder that VS Code has never opened, and that is in no repository, brings a second question: `git init` first, or open
   it without git. Esc gives up the switch.
-- Agents start once VS Code has loaded its extensions, some seconds after the project appears.
+- Agents start as soon as VS Code begins to load its extensions, some seconds after the switch. In a project that VS Code does not
+  trust yet, they wait for your answer.
+- VS Code brings back the terminals of a project's last session, with their text but without what ran in them. What starts
+  takes their place, and that of the empty one VS Code may open. With nothing ticked, they come back as always.
 
 ## A new project
 
@@ -98,6 +103,7 @@ back with the reason and with what you filled in. New projects cannot be made in
 | Open tabs, live | the helper, through VS Code's API |
 | Open tabs without the helper | `User/workspaceStorage/<id>/state.vscdb`, read only |
 | Open, close, create, delete, terminals | the helper. Without it, files are opened with VS Code's command line, and tabs cannot be closed |
+| What to start after a switch, and whether to close the old tabs | `start.json` beside the settings. The helper of that project takes it away as it loads, within two minutes |
 | Search in files | the `rg.exe` that comes with VS Code |
 | Repositories | `.git` folders on the drives, and in WSL for a git that is ticked |
 | Commits in the preview | `git log` |

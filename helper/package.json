@@ -3,11 +3,11 @@
   "displayName": "enderpearl helper",
   "description": "Lets the enderpearl app open and close tabs and start terminals. It has no interface of its own; the app installs and updates it.",
   "publisher": "enderpearl",
-  "version": "0.2.1",
+  "version": "0.2.4",
   "engines": { "vscode": "^1.82.0" },
   "main": "./extension.js",
-  "activationEvents": ["*"],
+  "activationEvents": ["onAuthenticationRequest:github", "onTerminal:*", "*"],
   "extensionKind": ["ui"],
   "capabilities": { "untrustedWorkspaces": { "supported": true }, "virtualWorkspaces": true },
-  "enderpearl": { "pipe": "" }
+  "enderpearl": { "pipe": "", "start": "" }
 }

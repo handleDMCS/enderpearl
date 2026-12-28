@@ -141,13 +141,16 @@ impl VsCode {
 
     /// Makes a project open without tabs. Not for one that a window shows: that window would write
     /// its tabs back. Unsaved files are kept elsewhere, and VS Code opens those all the same.
-    pub fn clear_tabs(&self, project: &Path) -> Result<(), String> {
-        for path in self.workspaces(project) {
-            open(&path, true)
+    /// True if VS Code knows the project: it may still have the tabs in its memory, where only the helper
+    /// can close them.
+    pub fn clear_tabs(&self, project: &Path) -> Result<bool, String> {
+        let known = self.workspaces(project);
+        for path in &known {
+            open(path, true)
                 .and_then(|db| db.execute("DELETE FROM ItemTable WHERE key = ?1", [EDITORS]))
                 .map_err(|e| format!("The old tabs could not be closed: {e}"))?;
         }
-        Ok(())
+        Ok(!known.is_empty())
     }
 
     /// files.exclude and search.exclude: VS Code's defaults, the user's and the project's.
@@ -244,7 +247,10 @@ fn tabs_of(state: &Value) -> Vec<Tab> {
             let name = file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
             let title = about["title"].as_str().map(str::to_owned);
             let kind = editor["id"].as_str().unwrap_or("tab");
-            let label = name.or(title).unwrap_or_else(|| kind.rsplit('.').next().unwrap_or(kind).to_owned());
+            let label = name.or(title).unwrap_or_else(|| match kind.rsplit('.').next().unwrap_or(kind) {
+                "gettingStartedInput" => "Welcome".into(),
+                other => other.to_owned(),
+            });
             let id = file.as_ref().map_or_else(|| format!("{kind}:{label}"), |f| f.display().to_string());
             let on_top = group["mru"][0].as_u64() == Some(at as u64);
             tabs.push(Tab { id, label, file, active: on_top && group["id"] == *active, dirty: false });
@@ -384,7 +390,7 @@ mod tests {
         ] });
         let tabs = tabs_of(&json!({ "editorpart.state": { "serializedGrid": { "root": root }, "activeGroup": 0 } }));
         let short: Vec<_> = tabs.iter().map(|t| (t.label.as_str(), t.file.is_some(), t.active)).collect();
-        assert_eq!(short, [("b.rs", true, false), ("x.png", true, true), ("gettingStartedInput", false, false)]);
+        assert_eq!(short, [("b.rs", true, false), ("x.png", true, true), ("Welcome", false, false)]);
         assert_eq!(tabs[0].file.as_deref(), Some(Path::new(r"F:\a\b.rs")));
     }
 
@@ -414,8 +420,10 @@ mod tests {
         assert_eq!(code.recent(9).len(), 1);
         assert!(same_path(&code.recent(9)[0], &project));
         assert_eq!(code.tabs(&project).len(), 1);
-        code.clear_tabs(&project).unwrap();
+        assert!(code.clear_tabs(&project).unwrap());
         assert_eq!(code.tabs(&project).len(), 0);
+        assert!(code.clear_tabs(&project).unwrap(), "none on the disk any more, but maybe in memory");
+        assert!(!code.clear_tabs(&dir).unwrap(), "VS Code never had it open");
         code.forget(&project).unwrap();
         assert_eq!(code.recent(9).len(), 0);
         std::fs::remove_dir_all(dir).unwrap();
