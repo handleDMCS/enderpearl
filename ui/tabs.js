@@ -65,7 +65,7 @@
 
     function target(row) {
       if (!row || row.path === ELSEWHERE) return null;
-      if (row.directory) return { folder: state.project.path + '\\' + row.path.replaceAll('/', '\\') };
+      if (row.directory) return { folder: model.join(state.project.path, row.path) };
       const { path, file, label, dirty } = byPath.get(row.path);
       return path || file ? { file: path || file, dirty } : { nothing: 'This tab shows no file.', name: label };
     }

@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- It runs on Linux with KDE Plasma 6 on Wayland: `./install.sh`. README.md, "On Linux", tells what is different there
+- Fixed: the recent projects were empty with newer versions of VS Code, which keep that list in `~/.vscode-shared`
+- Fixed: a trial copy with a VS Code profile of its own put its projects into the recent ones of the real VS Code
 - Fixed: "Close all open tabs" did nothing in a project that VS Code had open before, since it was started
 - Agents that start after a switch take the place of the terminals that VS Code brings back from the last session. Those stayed beside them, empty
 - A tab that shows no file, such as the Welcome page or the settings, is a row of its own in the open tabs, with an icon of its own. It looked like a file in a folder "Elsewhere", which now has only files from outside of the project

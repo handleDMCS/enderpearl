@@ -14,7 +14,7 @@
 //   panel.selected, panel.clear()    - is anything selected? Select nothing
 (() => {
   const model = globalThis.Pearl.model;
-  const { el, icon, button, define, mount } = globalThis.Pearl.ui;
+  const { el, icon, button, define, mount, bin: trash } = globalThis.Pearl.ui;
   const TOOLTIP_LINES = 40;
   const MANY = 20; // files opened at once without asking
   const MANY_HITS = 10; // a file with more matches than this starts folded, or it would push out the others
@@ -94,7 +94,7 @@
     // A file of a search in files is seen where it opens: at its first match.
     function target(row) {
       if (!row || row.create) return null;
-      if (row.directory) return { folder: state.project.path + '\\' + row.path.replaceAll('/', '\\') };
+      if (row.directory) return { folder: model.join(state.project.path, row.path) };
       const { line, column, spans } = (row.match ? row : row.first) || {};
       return { file: row.path, place: line && { line, column, spans }, dirty: !!tabs.get(row.path)?.dirty };
     }
@@ -120,7 +120,7 @@
     });
     field.addEventListener('focusin', () => view.classList.add('led'));
     field.addEventListener('focusout', () => view.classList.remove('led'));
-    const discard = mount('discard', bin, { label: 'Move to the Recycle Bin (Del)', question, run: remove, rest: () => view.focus({ preventScroll: true }) });
+    const discard = mount('discard', bin, { label: 'Move to the ' + trash + ' (Del)', question, run: remove, rest: () => view.focus({ preventScroll: true }) });
 
     // A file of a search in files opens at its first match.
     function activate(row, leave) {
@@ -220,9 +220,9 @@
     function question() {
       const list = targets();
       const folders = list.filter(path => known.has(path + '/')).length, single = list.length - folders;
-      if (list.length === 1) return 'Move ' + list[0].slice(list[0].lastIndexOf('/') + 1) + ' to the Recycle Bin?';
+      if (list.length === 1) return 'Move ' + list[0].slice(list[0].lastIndexOf('/') + 1) + ' to the ' + trash + '?';
       const parts = [folders && plural(folders, 'folder'), single && files(single)].filter(Boolean);
-      return 'Move ' + parts.join(' and ') + ' to the Recycle Bin?';
+      return 'Move ' + parts.join(' and ') + ' to the ' + trash + '?';
     }
     async function remove() {
       await run('remove', { paths: targets() });
@@ -414,14 +414,14 @@
           !row && ['↑ ↓', 'focus file'],
           ...own,
           row && !row.create && ['Space', row.directory ? 'select folder' : 'select'],
-          row && !row.create && ['Del', 'move to Recycle Bin'],
+          row && !row.create && ['Del', 'move to ' + trash],
           ['Ctrl+N', 'new file or folder'],
         ];
       }
       // Files are opened together. Folders alone are not, so Enter is for the row again.
       const files = [...picked].some(path => !path.endsWith('/'));
       const all = !files ? own : state.code === 'live' ? [['Enter', 'open selected'], ['Tab', 'open & stay']] : [['Enter Tab', 'open selected']];
-      return tree.drawing ? files ? all : [] : [...all, ['Del', 'move to Recycle Bin'], ['Ctrl+Z', 'undo selection'], ['Shift+↑ ↓', 'select more']];
+      return tree.drawing ? files ? all : [] : [...all, ['Del', 'move to ' + trash], ['Ctrl+Z', 'undo selection'], ['Shift+↑ ↓', 'select more']];
     }
 
     function startCreate() {

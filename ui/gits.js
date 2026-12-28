@@ -9,7 +9,7 @@
 //   await gits.open(settings)
 //   gits.update(sources)  - how it stands with each: [{ command, wsl, count, scanned, busy, error }]
 (() => {
-  const { el, define, mount } = globalThis.Pearl.ui;
+  const { el, define, mount, windows } = globalThis.Pearl.ui;
 
   define('gits', { setup(host, { behind, save, scan }) {
     const card = mount('card', host, { behind, keys: () => commands.keys() });
@@ -26,7 +26,7 @@
     let settings = { git: [] }, sources = [];
 
     const commands = mount('commands', list, {
-      verb: 'Search', add: 'Add a git', hint: 'wsl -d Debian git, or "D:\\my git\\git.exe"', on: false, naming: text => text, rest: () => done,
+      verb: 'Search', add: 'Add a git', hint: windows ? 'wsl -d Debian git, or "D:\\my git\\git.exe"' : '"/opt/my git/bin/git"', on: false, naming: text => text, rest: () => done,
       about(entry) {
         const { wsl, count, scanned, busy, error } = sources.find(source => source.command === entry.command) || {};
         const found = count + (count === 1 ? ' repository' : ' repositories');

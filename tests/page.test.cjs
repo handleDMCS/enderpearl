@@ -1183,3 +1183,32 @@ test('an error is shown, and VS Code without its helper is said to be read only'
   await row('main.rs', 'nav').locator('.shut').click();
   assert.equal(await text('.notice'), 'No helper.');
 }));
+
+test('on Linux: the trash, new projects by their path, and a preview that follows a save', () => on({ linux: true }, async ({ view, key, last, text }) => {
+  await key('Shift+Tab', 'Shift+Tab', 'ArrowDown', 'Delete');
+  assert.match(await text('.confirm'), / to the Trash\?/);
+  await key('Escape', 'Escape');
+  await key('ArrowUp');
+  await view.keyboard.type('~/new app');
+  await key('Enter');
+  await view.waitForTimeout(300);
+  assert.deepEqual((await last('room')), { folder: '~', name: 'new app' });
+  assert.match(await text('.ui-create .place'), /^~\/new app$/);
+  await key('Escape', 'Escape', 'Escape');
+  await view.keyboard.type('pipe.rs');
+  await view.waitForTimeout(300);
+  assert.deepEqual((await last('preview')).path, 'src/net/pipe.rs');
+  const before = await view.evaluate(() => asked.filter(([name]) => name === 'preview').length);
+  await view.evaluate(() => ender.emit('files', { root: '/home/me/beacon', tree: false, paths: ['src/net/pipe.rs'] }));
+  await view.waitForTimeout(300);
+  assert.equal(await view.evaluate(() => asked.filter(([name]) => name === 'preview').length), before + 1);
+}));
+
+test('Shift+Tab goes on to the repository, also by the name that WebKitGTK gives it', () => on({ linux: true }, async ({ view }) => {
+  const press = () => view.evaluate(() => document.activeElement.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Unidentified', code: 'Tab', shiftKey: true, bubbles: true, cancelable: true })));
+  await press();
+  assert.equal(await view.evaluate(() => !!document.activeElement.closest('.ui-tabs')), true);
+  await press();
+  assert.equal(await view.evaluate(() => !!document.activeElement.closest('.ui-repository')), true);
+}));

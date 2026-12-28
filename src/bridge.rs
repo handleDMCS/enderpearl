@@ -1,5 +1,5 @@
 //! The line to the helper in each VS Code window (helper/extension.js): JSON, one message per line,
-//! over a named pipe. A helper tells the state of its window whenever that changes, and answers
+//! over a named pipe of Windows or a socket of Linux. A helper tells the state of its window whenever that changes, and answers
 //! requests. The pipe also takes "show" and "quit" from a second start of enderpearl.
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::vscode::Tab;
-use crate::win::Pipe;
+use crate::sys::{self, Listener, Pipe};
 
 /// How long VS Code may take for something. It can be busy for a while after a window opens.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -95,19 +95,13 @@ impl Window {
 
 impl Bridge {
     /// Listens from now on. Fails when another enderpearl does already.
-    pub fn serve(self: &Arc<Self>, name: String, news: impl Fn(News) + Send + Sync + 'static) -> std::io::Result<()> {
-        let mut next = Pipe::accept(&name, true)?;
+    pub fn serve(self: &Arc<Self>, name: &str, news: impl Fn(News) + Send + Sync + 'static) -> std::io::Result<()> {
+        let mut listener = Listener::bind(name)?;
         let (bridge, news) = (self.clone(), Arc::new(news));
         std::thread::spawn(move || {
             loop {
-                if next.wait().is_ok() {
-                    // The next one listens before this one is served, so nobody finds the pipe missing.
-                    let after = accept(&name);
-                    let (bridge, news, pipe) = (bridge.clone(), news.clone(), std::mem::replace(&mut next, after));
-                    std::thread::spawn(move || bridge.follow(pipe, &*news));
-                } else {
-                    next = accept(&name);
-                }
+                let (bridge, news, pipe) = (bridge.clone(), news.clone(), listener.accept());
+                std::thread::spawn(move || bridge.follow(pipe, &*news));
             }
         });
         Ok(())
@@ -166,33 +160,22 @@ impl Bridge {
     }
 }
 
-fn accept(name: &str) -> Pipe {
-    loop {
-        match Pipe::accept(name, false) {
-            Ok(pipe) => return pipe,
-            Err(_) => std::thread::sleep(Duration::from_secs(1)),
-        }
-    }
-}
-
 /// Tells the enderpearl that is running to "show" itself or to "quit".
 pub fn tell_running(name: &str, what: &str) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::OpenOptions::new().write(true).open(format!(r"\\.\pipe\{name}"))?.write_all(format!("{{\"{what}\":true}}\n").as_bytes())
+    sys::connect(name)?.write_all(format!("{{\"{what}\":true}}\n").as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
     use std::io::Write;
 
-    fn connect(name: &str) -> (File, BufReader<File>) {
-        let path = format!(r"\\.\pipe\{name}");
+    fn connect(name: &str) -> (sys::Line, BufReader<sys::Line>) {
         let file = (0..50)
             .find_map(|_| {
                 std::thread::sleep(Duration::from_millis(20));
-                std::fs::OpenOptions::new().read(true).write(true).open(&path).ok()
+                sys::connect(name).ok()
             })
             .unwrap();
         (file.try_clone().unwrap(), BufReader::new(file))
@@ -204,8 +187,8 @@ mod tests {
         let bridge = Arc::new(Bridge::default());
         let (tell, told) = channel();
         let tell = Mutex::new(tell);
-        bridge.serve(name.clone(), move |news| drop(tell.lock().unwrap().send(news))).unwrap();
-        assert!(Arc::new(Bridge::default()).serve(name.clone(), |_| {}).is_err(), "only one enderpearl listens");
+        bridge.serve(&name, move |news| drop(tell.lock().unwrap().send(news))).unwrap();
+        assert!(Arc::new(Bridge::default()).serve(&name, |_| {}).is_err(), "only one enderpearl listens");
         let next = || told.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let (mut a, mut a_in) = connect(&name);

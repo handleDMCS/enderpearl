@@ -1,6 +1,6 @@
 //! The gits of this computer, as listed in the settings: which repositories they can see, and what
 //! enderpearl asks of them. git itself cannot tell where all repositories are, so a scan looks for
-//! their .git folders: on the drives of Windows directly, inside WSL through the git there.
+//! their .git folders: on the drives directly, inside WSL through the git there.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -14,9 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::settings::Program;
-use crate::{win, wsl};
+use crate::{sys, wsl};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Results go to the page in batches this far apart.
 const BATCH: Duration = Duration::from_millis(150);
 /// A git that has not ended by then hangs.
@@ -28,7 +27,9 @@ const OLD_IN_WSL: u64 = 600;
 
 /// Never projects, wherever they are: dependencies, caches, and what programs keep for themselves.
 const SKIPPED: [&str; 5] = ["node_modules", "venv", "__pycache__", "site-packages", "AppData"];
-/// Folders of Windows itself, at the root of a drive.
+/// The name in repositories.json for what the gits of this system see.
+const HERE: &str = if cfg!(windows) { "windows" } else { "linux" };
+/// Folders of Windows itself, at the root of a drive. Linux can have such a drive mounted.
 const SYSTEM: [&str; 7] =
     ["Windows", "Windows.old", "Program Files", "Program Files (x86)", "ProgramData", "System Volume Information", "PerfLogs"];
 /// The first line tells which distro it is. A folder that find may not read is no failure.
@@ -37,7 +38,8 @@ const FIND: &str = "!echo $WSL_DISTRO_NAME; find / -xdev \\( -path /proc -o -pat
 
 #[derive(Clone, Debug, PartialEq)]
 enum World {
-    Windows,
+    /// The system that enderpearl runs on.
+    Here,
     /// The distro that the command names, or else the default one.
     Wsl(Option<String>),
 }
@@ -59,8 +61,8 @@ impl Git {
         let program = words.next()?;
         let mut rest: Vec<String> = words.collect();
         let name = program.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
-        if name != "wsl" && name != "wsl.exe" {
-            return Some(Git { program, options: vec![], rest, world: World::Windows });
+        if !cfg!(windows) || (name != "wsl" && name != "wsl.exe") {
+            return Some(Git { program, options: vec![], rest, world: World::Here });
         }
         let (mut options, mut distro) = (Vec::new(), None);
         while let Some(word) = rest.first().cloned() {
@@ -86,7 +88,7 @@ impl Git {
     pub fn for_folder(list: &[Program], folder: &Path) -> Option<Git> {
         let place = wsl::place(folder);
         list.iter().filter_map(|entry| Git::new(&entry.command)).find(|git| match (&git.world, &place) {
-            (World::Windows, None) => true,
+            (World::Here, None) => true,
             (World::Wsl(own), Some(place)) => own.as_ref().is_none_or(|own| own.eq_ignore_ascii_case(&place.distro)),
             _ => false,
         })
@@ -94,13 +96,12 @@ impl Git {
 
     fn key(&self) -> String {
         match &self.world {
-            World::Windows => "windows".into(),
+            World::Here => HERE.into(),
             World::Wsl(distro) => format!("wsl {}", distro.as_deref().unwrap_or_default().to_lowercase()).trim_end().into(),
         }
     }
 
     fn command(&self, distro: Option<&str>) -> Command {
-        use std::os::windows::process::CommandExt;
         let mut command = Command::new(&self.program);
         command.args(&self.options);
         if let World::Wsl(own) = &self.world {
@@ -110,7 +111,8 @@ impl Git {
             command.arg("-e");
         }
         command.args(&self.rest).env("GIT_OPTIONAL_LOCKS", "0").env("WSL_UTF8", "1");
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        sys::quiet(&mut command);
         command
     }
 
@@ -129,10 +131,10 @@ impl Git {
 
     /// Finds every repository this git can see.
     fn scan(&self, found: &(impl Fn(PathBuf) + Sync)) -> Result<(), String> {
-        if self.world == World::Windows {
+        if self.world == World::Here {
             std::thread::scope(|scope| {
-                for drive in win::drives() {
-                    scope.spawn(move || walk(&drive, found));
+                for root in sys::roots() {
+                    scope.spawn(move || walk(&root, true, found));
                 }
             });
             return Ok(());
@@ -201,11 +203,11 @@ fn plain(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace('\0', "").trim_end_matches(['\r', '\n']).to_owned()
 }
 
-/// Every folder below this one that has a .git.
-fn walk(root: &Path, found: &impl Fn(PathBuf)) {
+/// Every folder below this one that has a .git. `drive`: it is where a scan begins.
+fn walk(root: &Path, drive: bool, found: &impl Fn(PathBuf)) {
     let mut left = vec![(root.to_path_buf(), false)];
     while let Some((folder, mut inside)) = left.pop() {
-        let at_root = folder.parent().is_none();
+        let at_root = drive && folder == root;
         let (mut below, mut repository) = (Vec::new(), false);
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             let (name, Ok(kind)) = (entry.file_name(), entry.file_type()) else { continue };
@@ -294,7 +296,7 @@ impl Repositories {
         // One in WSL is taken at its word: looking would start it.
         let mut list: Vec<PathBuf> = all.filter(|path| wsl::place(path).is_some() || path.is_dir()).cloned().collect();
         let mut seen = std::collections::HashSet::new();
-        list.retain(|path| seen.insert(win::plain(path)));
+        list.retain(|path| seen.insert(sys::plain(path)));
         list
     }
 
@@ -305,7 +307,7 @@ impl Repositories {
             let git = Git::new(&entry.command)?;
             let Found { paths, at, busy, error } = found.get(&git.key()).cloned().unwrap_or_default();
             Some(json!({
-                "command": entry.command, "on": entry.on, "wsl": git.world != World::Windows,
+                "command": entry.command, "on": entry.on, "wsl": git.world != World::Here,
                 "count": paths.len(), "scanned": at > 0, "busy": busy, "error": error,
             }))
         });
@@ -322,7 +324,7 @@ impl Repositories {
             let age = now().saturating_sub(entry.at);
             let due = match &git.world {
                 _ if all || entry.at == 0 => true,
-                World::Windows => age > OLD,
+                World::Here => age > OLD,
                 World::Wsl(distro) => age > OLD_IN_WSL && {
                     let distro = distro.clone().or_else(|| wsl::place(entry.paths.first()?).map(|place| place.distro));
                     let awake = awake.get_or_insert_with(wsl::awake);
@@ -418,8 +420,13 @@ mod tests {
     #[test]
     fn a_command_says_which_git_it_is() {
         let git = Git::new(r#""D:\my git\git.exe" -c x=y"#).unwrap();
-        assert_eq!((git.program.as_str(), git.rest.len(), git.key().as_str()), (r"D:\my git\git.exe", 2, "windows"));
+        assert_eq!((git.program.as_str(), git.rest.len(), git.key().as_str()), (r"D:\my git\git.exe", 2, HERE));
         assert_eq!(Git::new("  "), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_command_can_name_a_git_in_wsl() {
         for (command, key, options) in [
             ("wsl git", "wsl", 0), ("wsl.exe -e git", "wsl", 0), ("wsl", "wsl", 0), ("wsl -d Debian -- git", "wsl debian", 2),
             (r"C:\Windows\System32\wsl.exe -u root -d Debian git", "wsl debian", 4),
@@ -430,6 +437,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn a_folder_gets_a_git_of_its_own_world() {
         let list = [entry("wsl -d Debian git", false), entry("wsl git", false), entry("git", false)];
         let of = |path: &str| Git::for_folder(&list, Path::new(path)).map(|git| git.key());
@@ -449,7 +457,7 @@ mod tests {
         std::fs::write(dir.join("a/submodule/.git"), "gitdir: x").unwrap();
         std::fs::write(dir.join("tree/.git"), "gitdir: x").unwrap();
         let all = Mutex::new(Vec::new());
-        walk(&dir, &|path| all.lock().unwrap().push(path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")));
+        walk(&dir, false, &|path| all.lock().unwrap().push(path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")));
         let mut all = all.into_inner().unwrap();
         all.sort();
         assert_eq!(all, ["Windows/c", "a", "a/inner", "b/deep/er", "tree"]);
@@ -490,6 +498,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn only_ticked_gits_are_scanned_and_shown() {
         let home = folder("home");
         let known = json!({
@@ -511,14 +520,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn only_a_ticked_git_is_scanned_and_shown() {
+        let home = folder("home");
+        let known = json!({ HERE: { "paths": [home, home.join("gone")], "at": now() } });
+        std::fs::write(home.join("repositories.json"), known.to_string()).unwrap();
+        let repositories = Repositories::load(&home);
+        let off = [entry("git", false)];
+        assert!(repositories.list(&off).is_empty() && repositories.due(&off, true).is_empty());
+        let on = [entry("git", true), entry("/opt/other/git", true)];
+        assert_eq!(repositories.list(&on), [home.clone()]);
+        assert_eq!(repositories.due(&on, false).len(), 0, "the last scan is fresh");
+        assert_eq!(repositories.due(&on, true).len(), 1, "both share one scan");
+        assert!(repositories.due(&on, true).is_empty(), "it runs already");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn a_scan_that_fails_keeps_what_was_known() {
         let home = folder("fail");
-        std::fs::write(home.join("repositories.json"), json!({ "wsl": { "paths": [r"\\wsl.localhost\U\x"], "at": 5 } }).to_string()).unwrap();
+        std::fs::write(home.join("repositories.json"), json!({ HERE: { "paths": [home], "at": 5 } }).to_string()).unwrap();
         let repositories = Repositories::load(&home);
-        let git = Git { program: "no-such-program-here".into(), options: vec![], rest: vec![], world: World::Wsl(None) };
+        let git = Git { program: "no-such-program-here".into(), options: vec![], rest: vec!["git".into()], world: World::Wsl(None) }; // the scan that starts a program
         let told = std::cell::Cell::new(0);
-        repositories.scan(vec![("wsl".into(), git)], || told.set(told.get() + 1));
-        let on = [entry("wsl git", true)];
+        repositories.scan(vec![(HERE.into(), git)], || told.set(told.get() + 1));
+        let on = [entry("git", true)];
         assert_eq!((repositories.list(&on).len(), told.get()), (1, 1));
         assert!(repositories.sources(&on)[0]["error"].as_str().unwrap().contains("did not start"));
         assert!(repositories.due(&on, false).is_empty(), "it is not tried again by itself");

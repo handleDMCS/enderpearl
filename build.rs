@@ -1,14 +1,18 @@
-//! Gives the program its icon and version, as Explorer, the Start menu and Task Manager show them.
+//! Gives the program its icon and version, as Explorer, the Start menu and Task Manager show them. A program
+//! of Linux has neither: install.sh puts linux/enderpearl.svg where the desktop looks for icons.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 #[path = "src/icon.rs"]
 mod icon;
 
-use std::path::PathBuf;
+#[cfg(not(windows))]
+fn main() {}
 
+#[cfg(windows)]
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
-    let path = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("enderpearl.ico");
+    let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("enderpearl.ico");
     std::fs::write(&path, ico(&[16, 32, 48, 128])).unwrap();
     winresource::WindowsResource::new()
         .set_icon(path.to_str().unwrap())

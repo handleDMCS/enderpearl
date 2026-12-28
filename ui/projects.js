@@ -15,6 +15,7 @@
 //   projects.reset()       - read the list of all projects again when it is needed next
 (() => {
   const model = globalThis.Pearl.model;
+  const { pathKey } = model;
   const { el, button, define, mount } = globalThis.Pearl.ui;
   const MAX = 50; // found by a search
 
@@ -41,7 +42,6 @@
     let state = { project: null, recents: [] };
     let every = null; // all projects, read when the user starts to search them
     const forgotten = new Set();
-    const pathKey = path => path.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
     let open = null;
     let gits = [];
     const status = el('span', 'state'), words = el('span'); // how VS Code is
@@ -85,7 +85,7 @@
     function newcomer(query) {
       // In WSL none can be made for now, so then it goes beside the last project that is not there.
       const beside = model.parent([state.project, ...state.recents].find(project => project && !model.inWsl(project.path))?.path || '');
-      const at = model.proposed(query, beside), path = at && at.folder.replace(/\\+$/, '') + '\\' + at.name;
+      const at = model.proposed(query, beside), path = at && model.join(at.folder, at.name);
       const named = at && ![...state.recents, ...(every || [])].some(project => pathKey(project.path) === pathKey(path));
       return {
         key: 'new', label: named ? 'Make a new project ' + at.name : 'Make a new project', name: named ? 'New project ' + at.name : 'New project…',

@@ -204,8 +204,16 @@
 
   const inWsl = path => /^\\\\wsl(\.localhost|\$)\\/i.test(path);
 
+  // A path of Linux: /home/me, or ~ for the user's own folder. The others are paths of Windows.
+  const isUnix = path => /^[/~]/.test(path);
+  // Something in a folder. path: with "/" between the parts, or a name.
+  const join = (folder, path) => (isUnix(folder) ? folder.replace(/\/+$/, '') + '/' + path : folder.replace(/[\\/]+$/, '') + '\\' + path.replaceAll('/', '\\'));
+  // A path as it can be compared. Windows takes large and small letters for the same.
+  const pathKey = path => (isUnix(path) ? path.replace(/\/+$/, '') : path.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase());
+
   // The folder around a folder. That of a drive, or of a share on the network, is itself.
   function parent(path) {
+    if (isUnix(path)) return path.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || (path[0] === '/' ? '/' : path);
     const root = /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+)/i.exec(path)?.[0] ?? '';
     const up = path.replace(/\\+$/, '').replace(/\\[^\\]*$/, '');
     return up.length > root.length ? up : root;
@@ -214,9 +222,9 @@
   // The new project that a query names: { folder, name }, or null when it is no name for a folder.
   // It goes beside the others, unless the query is a full path.
   function proposed(query, beside) {
-    const [, folder, name] = /^([a-z]:[\\/](?:.*[\\/])?)?([^\\/]+)[\\/]?$/i.exec(query.trim()) || [];
-    if (!name || !creatable(name, new Set())) return null;
-    return { folder: folder ? parent(folder.replace(/[\\/]+/g, '\\') + name) : beside, name };
+    const [, folder, name] = /^([a-z]:[\\/](?:.*[\\/])?|~?\/(?:.*\/)?)?([^\\/]+)[\\/]?$/i.exec(query.trim()) || [];
+    if (!name || name === '~' || !creatable(name, new Set())) return null;
+    return { folder: folder ? parent(isUnix(folder) ? folder.replace(/\/+/g, '/') + name : folder.replace(/[\\/]+/g, '\\') + name) : beside, name };
   }
 
   // The selected files, and the folders selected as a whole (they end in "/").
@@ -300,8 +308,8 @@
   // The projects that a query names, the best first: those whose name starts with it, then those
   // whose name has it, then those whose path has it. In each group the order stays.
   function projects(list, query) {
-    const term = query.trim().replaceAll('/', '\\');
     const found = list.flatMap(project => {
+      const term = isUnix(project.path) ? query.trim() : query.trim().replaceAll('/', '\\');
       const marks = spans(project.name, term);
       const detailMarks = marks.length ? [] : spans(project.path, term);
       if (!marks.length && !detailMarks.length) return [];
@@ -401,7 +409,7 @@
   }
 
   const model = {
-    build, ancestors, rows, completions, shared, spans, occurrences, pieces, fold, ranked, creatable, inWsl, parent, proposed, found, program, projects,
+    build, ancestors, rows, completions, shared, spans, occurrences, pieces, fold, ranked, creatable, inWsl, isUnix, join, pathKey, parent, proposed, found, program, projects,
     place, readme, Selection,
   };
   if (typeof module === 'object') module.exports = model;

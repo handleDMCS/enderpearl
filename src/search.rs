@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::sys;
+
 const MAX_MATCHES: usize = 2000;
 /// Results go to the page in batches this far apart.
 const BATCH: Duration = Duration::from_millis(60);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -66,7 +67,6 @@ impl Search {
 
     /// Runs one search to its end, and stops the one before it. `found` gets the results.
     pub fn run(&self, ripgrep: &Path, root: &Path, excludes: &[String], q: &Query, found: impl Fn(Value)) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
         if !self.cancel_older(q.serial) || q.query.trim().is_empty() {
             return Ok(());
         }
@@ -78,8 +78,8 @@ impl Search {
         command.args((!q.regex).then_some("--fixed-strings")).args(q.word.then_some("--word-regexp"));
         command.args(excludes.iter().map(|glob| format!("--glob=!{glob}")));
         command.args(["--regexp", &q.query, "--", "."]).current_dir(root);
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
-        let mut child = command.spawn().map_err(|e| format!("The search did not start: {e}"))?;
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = sys::quiet(&mut command).spawn().map_err(|e| format!("The search did not start: {e}"))?;
         let (output, mut errors) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let mut running = self.0.lock().unwrap();
         if running.serial != q.serial || running.stopped {
@@ -108,7 +108,7 @@ impl Search {
                 }
                 // The matches of a file come together, so a batch never splits them.
                 Some("end") if !matches.is_empty() => {
-                    let path = event["data"]["path"]["text"].as_str().unwrap_or_default().replace('\\', "/");
+                    let path = sys::slashed(event["data"]["path"]["text"].as_str().unwrap_or_default());
                     let path = path.strip_prefix("./").unwrap_or(&path);
                     batch.push(json!({ "path": path, "matches": std::mem::take(&mut matches) }));
                     if sent.elapsed() > BATCH && total < MAX_MATCHES {

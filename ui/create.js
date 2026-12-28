@@ -14,6 +14,7 @@
 //   create.keys()   - what the keys do in a part that has its own, or null
 (() => {
   const { el, button, define } = globalThis.Pearl.ui;
+  const { join } = globalThis.Pearl.model;
   const WAIT = 120; // ms after the last letter
   const GIT = { free: 'Make it a repository', inside: 'In a repository already', none: 'No git works here' };
 
@@ -71,7 +72,7 @@
       const asked = ++serial, wanted = { folder: folder.value.trim(), name: name.value.trim() };
       const missing = !wanted.name ? 'Type a name for it.' : !wanted.folder ? 'Choose the folder it goes in.' : '';
       clearTimeout(timer);
-      say(failed || missing || wanted.folder.replace(/[\\/]+$/, '') + '\\' + wanted.name, failed);
+      say(failed || missing || join(wanted.folder, wanted.name), failed);
       ready(!missing);
       if (missing) return;
       timer = setTimeout(async () => {

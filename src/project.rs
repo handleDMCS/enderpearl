@@ -3,11 +3,14 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::sys;
 
 /// Version control data, installed dependencies and tool caches: never what anybody looks for, and
 /// often most of the files under a project.
@@ -95,8 +98,30 @@ pub struct Changes {
     pub paths: std::collections::HashSet<String>,
 }
 
+/// Keeps a watch going until it is dropped.
+pub type Watching = Arc<Mutex<RecommendedWatcher>>;
+
+/// Watches the folders below this one for Linux, which takes each by itself: a watch of everything would
+/// spend thousands on dependencies and what a build makes. It is the choice of `list`.
+fn follow(watching: &Weak<Mutex<RecommendedWatcher>>, folder: &Path) {
+    let mut left = vec![folder.to_owned()];
+    while let Some(folder) = left.pop() {
+        let Some(watching) = watching.upgrade() else { return }; // the overlay has closed
+        if watching.lock().unwrap().watch(&folder, RecursiveMode::NonRecursive).is_err() {
+            continue; // it is gone again, or Linux gives no more of them
+        }
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let skipped = |name: &std::ffi::OsStr| SKIPPED.iter().any(|other| name == *other);
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !skipped(&entry.file_name()) && !entry.path().join(CACHE_MARK).exists() {
+                left.push(entry.path());
+            }
+        }
+    }
+}
+
 /// Saves affect search and preview. Only a change of names or excludes needs a new listing.
-pub fn watch(root: &Path, changed: impl Fn(Changes) + Send + 'static) -> Option<RecommendedWatcher> {
+pub fn watch(root: &Path, changed: impl Fn(Changes) + Send + 'static) -> Option<Watching> {
+    const EACH: bool = cfg!(target_os = "linux");
     let (tell, told) = channel();
     let folder = root.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -114,13 +139,18 @@ pub fn watch(root: &Path, changed: impl Fn(Changes) + Send + 'static) -> Option<
             if path.components().any(|c| SKIPPED.iter().any(|s| c.as_os_str() == *s)) {
                 continue;
             }
-            let path = path.to_string_lossy().replace('\\', "/");
+            let path = sys::slashed(&path.to_string_lossy());
             let _ = tell.send((moves || path == ".vscode/settings.json", path));
         }
     })
     .ok()?;
-    watcher.watch(root, RecursiveMode::Recursive).ok()?;
+    watcher.watch(root, if EACH { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).ok()?;
+    let watching = Arc::new(Mutex::new(watcher));
+    let (ours, root) = (Arc::downgrade(&watching), root.to_owned());
     std::thread::spawn(move || {
+        if EACH {
+            follow(&ours, &root);
+        }
         while let Ok(first) = told.recv() {
             // Until it is quiet, but a long build must not hold the news back.
             let start = Instant::now();
@@ -139,10 +169,15 @@ pub fn watch(root: &Path, changed: impl Fn(Changes) + Send + 'static) -> Option<
             if all {
                 changes.paths.clear();
             }
+            // Before the news, so that the new listing has what came into a new folder until now.
+            if EACH && changes.tree {
+                let new = changes.paths.iter().map(|path| root.join(path)).filter(|path| path.is_dir());
+                (if all { vec![root.clone()] } else { new.collect() }).iter().for_each(|folder| follow(&ours, folder));
+            }
             changed(changes);
         }
     });
-    Some(watcher)
+    Some(watching)
 }
 
 /// The full path of something in the project. Nothing leads out of it.
@@ -152,10 +187,11 @@ pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
     }
     let relative = Path::new(path);
     let plain = !path.is_empty() && relative.components().all(|c| matches!(c, Component::Normal(_)));
-    if plain { Ok(root.join(path.replace('/', "\\"))) } else { Err(format!("\"{path}\" is not a path in this project.")) }
+    if plain { Ok(root.join(sys::native(path))) } else { Err(format!("\"{path}\" is not a path in this project.")) }
 }
 
-/// Where a new project of this name goes: a folder that is not there yet, in one that is.
+/// Where a new project of this name goes: a folder that is not there yet, in one that is. Linux allows
+/// almost any name, but a repository can come to Windows as well.
 pub fn room(folder: &Path, name: &str) -> Result<PathBuf, String> {
     let device = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
     let port = device.strip_prefix("COM").or(device.strip_prefix("LPT")).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
@@ -165,7 +201,8 @@ pub fn room(folder: &Path, name: &str) -> Result<PathBuf, String> {
         return Err(format!("\"{name}\" cannot be the name of a folder."));
     }
     if !folder.is_absolute() {
-        return Err(r"The folder needs its full path, such as C:\projects.".into());
+        let example = if cfg!(windows) { r"C:\projects" } else { "~/projects" };
+        return Err(format!("The folder needs its full path, such as {example}."));
     }
     let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned());
     if !folder.is_dir() {
@@ -238,10 +275,13 @@ mod tests {
 
     #[test]
     fn nothing_leads_out_of_the_project() {
-        let root = Path::new(r"F:\p");
-        assert_eq!(inside(root, "a/b.rs").unwrap(), Path::new(r"F:\p\a\b.rs"));
-        for bad in ["", "../x", "a/../../x", "/x", r"C:\x", "C:x", r"\\s\x"] {
+        let root = Path::new(if cfg!(windows) { r"F:\p" } else { "/p" });
+        assert_eq!(inside(root, "a/b.rs").unwrap(), root.join("a").join("b.rs"));
+        for bad in ["", "../x", "a/../../x", "/x"] {
             assert!(inside(root, bad).is_err(), "{bad}");
+        }
+        for bad in [r"C:\x", "C:x", r"\\s\x"] {
+            assert_eq!(inside(root, bad).is_err(), cfg!(windows), "{bad}"); // plain names on Linux
         }
     }
 
@@ -249,21 +289,24 @@ mod tests {
     fn a_new_project_goes_where_there_is_room() {
         let dir = folder("room");
         assert_eq!(room(&dir, "Dự án 2.0").unwrap(), dir.join("Dự án 2.0"));
-        assert_eq!(room(&dir.join(r"x\.."), "console").unwrap(), dir.join("console"), "the path is a plain one");
+        if cfg!(windows) {
+            assert_eq!(room(&dir.join(r"x\.."), "console").unwrap(), dir.join("console"), "the path is a plain one");
+        }
         for bad in ["", ".", "..", "a/b", r"a\b", "a:b", "what?", "end.", "end ", "nul", "Com1.txt", "a\tb"] {
             assert!(room(&dir, bad).unwrap_err().contains("cannot be the name"), "{bad}");
         }
         assert!(room(Path::new("projects"), "a").unwrap_err().contains("full path"));
         assert!(room(&dir.join("gone"), "a").unwrap_err().ends_with("gone is not there."));
         begin(&dir.join("a"), true, || Ok(())).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(r"a\README.md")).unwrap(), "# a\n");
-        assert!(room(&dir, "A").unwrap_err().ends_with("is there already."));
+        assert_eq!(std::fs::read_to_string(dir.join("a/README.md")).unwrap(), "# a\n");
+        assert_eq!(room(&dir, "A").is_err(), cfg!(windows), "for Linux it is another name");
+        assert!(room(&dir, "a").unwrap_err().ends_with("is there already."));
         assert!(begin(&dir.join("a"), true, || Ok(())).is_err(), "never over an existing folder");
-        assert!(dir.join(r"a\README.md").exists());
+        assert!(dir.join("a/README.md").exists());
         // Nothing stays behind of one that failed, but what somebody else has put there does.
         assert_eq!(begin(&dir.join("b"), true, || Err("no git".into())).unwrap_err(), "no git");
         assert!(room(&dir, "b").is_ok());
-        let other = dir.join(r"c\other.txt");
+        let other = dir.join("c/other.txt");
         assert!(begin(&dir.join("c"), true, || std::fs::write(&other, "").map_err(|e| e.to_string()).and(Err("no git".into()))).is_err());
         assert!(other.exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -284,7 +327,13 @@ mod tests {
         assert!(told.recv_timeout(Duration::from_millis(700)).is_err());
         create(&dir.join("new.txt"), false).unwrap();
         assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().tree);
+        // In a folder that is newer than the watch, and has more folders already.
+        create(&dir.join("deep/er/one.txt"), false).unwrap();
+        assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().tree);
+        std::fs::write(dir.join("deep/er/one.txt"), "changed").unwrap();
+        assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().paths.contains("deep/er/one.txt"));
         drop(watcher);
+        assert!(told.recv_timeout(Duration::from_secs(5)).is_err(), "the watch has ended");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

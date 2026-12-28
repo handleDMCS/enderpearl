@@ -83,6 +83,9 @@ test('what the app has left starts while the helper loads: once, in its project,
     assert.deepEqual(open(null), []);
     assert.deepEqual(open('f:\\beacon'), ['claude', 'codex']);
     assert.deepEqual(open('f:\\beacon'), [], 'only once');
+    leave({ folder: '/home/me/Beacon' });
+    assert.deepEqual(open('/home/me/beacon'), [], 'another folder on Linux');
+    assert.deepEqual(open('/home/me/Beacon'), ['claude', 'codex']);
     leave({ until: Date.now() - 1 });
     assert.deepEqual(open('f:\\beacon'), [], 'the switch was given up');
     leave();

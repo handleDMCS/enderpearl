@@ -1,4 +1,5 @@
-//! What the user has chosen, kept in %LOCALAPPDATA%\enderpearl\settings.json.
+//! What the user has chosen, kept in settings.json: in %LOCALAPPDATA%\enderpearl on Windows, and in
+//! ~/.local/share/enderpearl on Linux.
 
 use std::path::{Path, PathBuf};
 
@@ -38,7 +39,7 @@ impl Default for Settings {
         Settings {
             hotkey: "Alt+E".into(),
             agents: [("claude", "claude"), ("codex", "codex"), ("agy", "agy")].map(off).into(),
-            git: [("Windows", "git"), ("WSL", "wsl git")].map(off).into(),
+            git: if cfg!(windows) { vec![off(("Windows", "git")), off(("WSL", "wsl git"))] } else { vec![off(("Linux", "git"))] },
             clear_tabs: true,
             new_window: false,
             git_init: true,
@@ -50,7 +51,8 @@ impl Default for Settings {
 /// The folder that enderpearl keeps its own files in. A test sets ENDERPEARL_HOME.
 pub fn home() -> PathBuf {
     let own = std::env::var_os("ENDERPEARL_HOME").map(PathBuf::from);
-    own.unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("enderpearl"))
+    let kept = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "XDG_DATA_HOME" }).map(PathBuf::from);
+    own.unwrap_or_else(|| kept.unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".local/share")).join("enderpearl"))
 }
 
 pub fn file(home: &Path) -> PathBuf {
@@ -96,7 +98,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.agents.push(Program { name: "again".into(), command: "claude --resume".into(), on: true });
         settings.save(&home).unwrap();
-        settings.git[1].on = true;
+        settings.git[0].on = true;
         settings.save(&home).unwrap();
         assert_eq!(Settings::load(&home).0, settings);
         std::fs::write(file(&home), r#"{"clearTabs": false}"#).unwrap();

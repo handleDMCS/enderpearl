@@ -44,7 +44,11 @@ Start it with:
 
 const OLDER = [project('F:\\old\\wiz_tree'), project('F:\\google\\notes')];
 
-module.exports = async function page({ width = 1440, height = 824, state = {}, files = FILES, folders = ['empty'] } = {}) {
+// The same on Linux: F:\beacon is /home/me/beacon there.
+const onLinux = value => JSON.parse(JSON.stringify(value).replace(/[A-Z]:((?:\\\\[^"\\]+)+)/g, (_, path) => '/home/me' + path.replaceAll('\\\\', '/')));
+
+module.exports = async function page({ width = 1440, height = 824, state = {}, files = FILES, folders = ['empty'], linux = false } = {}) {
+  const here = linux ? onLinux : value => value;
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
   const view = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1.25 });
   const errors = [];
@@ -55,8 +59,11 @@ module.exports = async function page({ width = 1440, height = 824, state = {}, f
     if (path === '/preview') return route.fulfill({ body: PICTURE, contentType: 'image/svg+xml' });
     route.fulfill({ body: readFileSync(join(__dirname, '../ui', path)), contentType: TYPES[extname(path)] });
   });
-  await view.addInitScript(({ files, folders, projects, readme, saved }) => {
+  await view.addInitScript(({ files, folders, projects, readme, saved, linux }) => {
     window.asked = [];
+    // The tests say which system it is, and not the computer that they run on.
+    Object.defineProperty(navigator, 'platform', { get: () => (linux ? 'Linux x86_64' : 'Win32') });
+    const join = (folder, name) => folder.replace(/[\\/]+$/, '') + (linux ? '/' : '\\') + name;
     // How it stands with the gits as they were saved last. scans: what is known of each command.
     window.scans = {};
     const gits = () => (asked.findLast(([name]) => name === 'settings')?.[1].git ?? saved)
@@ -66,12 +73,12 @@ module.exports = async function page({ width = 1440, height = 824, state = {}, f
       fresh: () => false,
       // Where a new project can go: F:\\mono is a repository, and what VS Code knows is there already.
       room: ({ folder, name }) => {
-        const path = folder.replace(/\\+$/, '') + '\\' + name;
+        const path = join(folder, name);
         if (projects.some(project => project.path.toLowerCase() === path.toLowerCase())) return { problem: path + ' is there already.' };
         return { path, git: folder.startsWith('F:\\mono') ? 'inside' : 'free' };
       },
-      make: ({ folder, name }) => ({ path: folder.replace(/\\+$/, '') + '\\' + name, name }),
-      about: ({ path }) => ({ readme: path === 'F:\\beacon' ? readme : null }),
+      make: ({ folder, name }) => ({ path: join(folder, name), name }),
+      about: ({ path }) => ({ readme: /[\\/]beacon$/.test(path) ? readme : null }),
       commits: ({ path }) => (path.includes('excalidraw') ? [
         { id: '1f2e3d4', who: 'Kim', when: '2 days ago', what: 'Draw the arrows first' }, { id: '5a6b7c8', who: 'Lee', when: '3 weeks ago', what: 'First version' },
       ] : Promise.reject(Error('fatal: not a git repository (or any of the parent directories): .git'))),
@@ -95,9 +102,9 @@ module.exports = async function page({ width = 1440, height = 824, state = {}, f
       await 0;
       try { ender.reply(id, true, (await answers[name]?.(args)) ?? true); } catch (error) { ender.reply(id, false, error.message); }
     } };
-  }, { files, folders, projects: [...STATE.recents, ...OLDER], readme: README, saved: STATE.settings.git });
+  }, { files, folders, projects: here([...STATE.recents, ...OLDER]), readme: README, saved: STATE.settings.git, linux });
   await view.goto('http://ender.localhost/index.html');
-  const all = { ...STATE, ...state };
+  const all = here({ ...STATE, ...state });
   const open = () => view.evaluate(state => ender.emit('open', state), all);
   await open();
   await view.waitForTimeout(450);

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use crate::sys;
 use crate::vscode::VsCode;
 
 const MANIFEST: &str = include_str!("../helper/package.json");
@@ -18,7 +19,7 @@ const SWITCH: Duration = Duration::from_secs(120);
 pub fn pipe_name(home: &Path) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    crate::win::plain(home).hash(&mut hasher);
+    sys::plain(home).hash(&mut hasher);
     format!("enderpearl-{:016x}", hasher.finish())
 }
 
@@ -52,7 +53,7 @@ pub fn install(code: &VsCode, home: &Path, again: bool) -> Result<bool, String> 
         return Ok(false);
     }
     let vsix = home.join("enderpearl-helper.vsix");
-    manifest["enderpearl"] = json!({ "pipe": pipe_name(home), "start": start_file(home) });
+    manifest["enderpearl"] = json!({ "pipe": sys::address(&pipe_name(home)), "start": start_file(home) });
     let files = [("extension/package.json", manifest.to_string()), ("extension/extension.js", CODE.to_owned())];
     std::fs::create_dir_all(home).and_then(|()| std::fs::write(&vsix, zip(&files))).map_err(|e| e.to_string())?;
     // VS Code's command line can crash at its end, after it has installed the helper.
@@ -125,13 +126,13 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    /// Windows' own tar reads .zip files too.
+    /// Windows' own tar reads .zip files too, and so does the one of Arch's package manager.
     #[test]
     fn the_package_can_be_unpacked() {
         let dir = std::env::temp_dir().join(format!("enderpearl-zip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x.zip"), zip(&[("a/one.txt", "first".into()), ("a/two.txt", "đôi".into())])).unwrap();
-        let tar = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\tar.exe");
+        let tar = std::env::var_os("SystemRoot").map_or("bsdtar".into(), |root| Path::new(&root).join(r"System32\tar.exe"));
         let done = std::process::Command::new(tar).args(["-xf", "x.zip"]).current_dir(&dir).status().unwrap();
         assert!(done.success());
         assert_eq!(std::fs::read_to_string(dir.join("a/one.txt")).unwrap(), "first");

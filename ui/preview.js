@@ -12,6 +12,7 @@
 //   preview.update(state)
 (() => {
   const model = globalThis.Pearl.model;
+  const { isUnix, join, pathKey } = model;
   const { el, icon, marked, define } = globalThis.Pearl.ui;
   // ms on something until it is shown, so that nothing is read for what is only passed.
   const KEYBOARD = 70, MOUSE = 160;
@@ -204,11 +205,12 @@
     }
     function changed(paths) {
       if (!project) return;
-      const full = path => (/^(?:[a-z]:|\\\\)/i.test(path) ? path : project.folder + '\\' + path).replaceAll('/', '\\').toLowerCase();
+      const full = path => pathKey(/^(?:[a-z]:|\\\\|\/)/i.test(path) ? path : join(project.folder, path));
+      const slash = isUnix(project.folder) ? '/' : '\\';
       const files = paths.map(full);
-      const affected = path => !files.length || files.some(file => file === path || path.startsWith(file + '\\'));
+      const affected = path => !files.length || files.some(file => file === path || path.startsWith(file + slash));
       const folderChanged = path => affected(full(path)) || files.some(file =>
-        file.slice(0, file.lastIndexOf('\\')) === full(path) && /^readme(?:\.|$)/.test(file.slice(file.lastIndexOf('\\') + 1)));
+        file.slice(0, file.lastIndexOf(slash)) === full(path) && /^readme(?:\.|$)/i.test(file.slice(file.lastIndexOf(slash) + 1)));
       for (const folder of folders.keys()) if (folderChanged(folder)) folders.delete(folder);
       const target = pointed || focused || project;
       if (target.file ? affected(full(target.file)) : target.folder && folderChanged(target.folder)) {

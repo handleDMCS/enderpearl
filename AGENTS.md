@@ -1,7 +1,7 @@
 # Agent instructions
 
-enderpearl is a Windows tray program in Rust with one overlay (WebView2, plain HTML, CSS and
-JavaScript): Alt+E jumps between VS Code projects, files and tabs. README.md has every key and what
+enderpearl is a tray program in Rust for Windows and Linux (KDE Plasma) with one overlay (WebView2 or
+WebKitGTK, plain HTML, CSS and JavaScript): Alt+E jumps between VS Code projects, files and tabs. README.md has every key and what
 each piece of data comes from. Read it first, and keep it true.
 
 It stands alone. Do not add code, styles or paths that depend on another project on this computer.
@@ -10,14 +10,17 @@ It stands alone. Do not add code, styles or paths that depend on another project
 
 | Path | What |
 |---|---|
-| `src/main.rs` | The window, the tray, and the files of the page |
+| `src/main.rs` | The start, the files of the page, and its line to the program |
+| `src/app/windows.rs`, `src/app/linux.rs` | The window, the tray and the key, once for each system. `main.rs` picks one |
+| `src/app/kwin.rs`, `src/app/layer.rs` | Linux: what KWin is asked for (window in front, focus, key), and the overlay as a layer with blur |
 | `src/core.rs` | Every request the page can make (`Core::handle`) |
-| `src/bridge.rs`, `src/helper.rs` | The named pipe to VS Code, and the installer of the helper |
+| `src/bridge.rs`, `src/helper.rs` | The line to VS Code (a named pipe, on Linux a socket), and the installer of the helper |
 | `src/vscode.rs` | What VS Code keeps on disk. Works without the helper |
 | `src/project.rs`, `src/search.rs` | The files of a project, and ripgrep |
 | `src/git.rs`, `src/wsl.rs` | The gits in the settings and their scans, and the paths in WSL |
 | `src/preview.rs` | What the preview reads |
-| `src/win.rs` | The only place for Windows API calls |
+| `src/sys/windows.rs`, `src/sys/linux.rs` | The same functions for each system: files, programs, dialogs, the line. The only place for calls of the Windows API |
+| `install.cmd`, `install.sh`, `linux/` | The installers, and the icon and menu entry for Linux |
 | `helper/` | The VS Code extension: one file, no interface |
 | `ui/app.js` | Puts the page together, the global keys, and the line to the program |
 | `ui/core.js`, `ui/theme.css` | How components work, the base style, the icons; the palette |
@@ -70,6 +73,10 @@ The owner chose these. Ask before changing one.
 
 ## Rules
 
+- **Both systems stay whole.** What differs goes into `src/sys` or `src/app`, with the same name on both sides, and not into
+  `cfg` lines all over. On the page: `Pearl.ui.windows`, and the functions for paths in `ui/model.js`.
+- **The page runs in two engines.** WebKitGTK is not Chromium: it calls Shift+Tab "Unidentified" (`ui/core.js` corrects that). The
+  page tests use Chromium, so try new keys in the program on Linux too.
 - **No framework and no build step for the page.** A component is one file with its markup, style and
   behaviour, as the top of `ui/core.js` describes. What it needs is handed in through its props.
 - **A new file in `ui/` goes in two lists:** `ui/index.html`, and `files!` in `src/main.rs`. Without the
@@ -101,7 +108,8 @@ The owner chose these. Ask before changing one.
 2. A change in behaviour gets a test. For a change in the look, take screenshots with
    `tests/page.cjs`, dark and light, wide and narrow, and look at them.
 3. Update README.md, and CHANGELOG.md under "Unreleased".
-4. Hot-install it so the owner can try it right away:
+4. Hot-install it so the owner can try it right away. On Linux that is `./install.sh`, and then
+   `pgrep -x enderpearl; ls $XDG_RUNTIME_DIR/enderpearl-*.sock`. On Windows:
    - Run `install.cmd` by its full path (`cmd /c "F:\enderpearl\install.cmd"` in PowerShell, or
      `cmd //c 'F:\enderpearl\install.cmd'` in Git Bash). It builds, sends `--quit` to any running
      instance, installs the new binary, updates the Start menu shortcut, and starts `--tray`.

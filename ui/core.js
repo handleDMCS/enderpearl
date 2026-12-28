@@ -183,5 +183,14 @@
   }
   const escapes = () => step()?.what() || ''; // what it would do
 
-  Pearl.ui = { icons, icon, el, button, checkbox, marked, define, mount, onEscape, escape, escapes };
+  // What a part of the system is called.
+  const windows = /^win/i.test(navigator.platform);
+  const bin = windows ? 'Recycle Bin' : 'Trash';
+
+  // The engine on Linux has no name for Tab while Shift is held. Before any component sees the key.
+  addEventListener('keydown', e => {
+    if (e.code === 'Tab' && e.key !== 'Tab') Object.defineProperty(e, 'key', { value: 'Tab' });
+  }, true);
+
+  Pearl.ui = { windows, bin, icons, icon, el, button, checkbox, marked, define, mount, onEscape, escape, escapes };
 })();

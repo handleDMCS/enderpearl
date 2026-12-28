@@ -1,12 +1,15 @@
-//! Everything that needs the Windows API directly.
+//! What enderpearl needs of Windows. linux.rs beside it has the same functions for Linux. Those at
+//! the end of this list are for src/app/windows.rs alone.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::{Error, Result};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -24,11 +27,60 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
 pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
 // ------------------------------------------------------------------- pipe
+
+/// Where programs find the pipe of this name.
+pub fn address(name: &str) -> String {
+    format!(r"\\.\pipe\{name}")
+}
+
+/// The other end of a pipe, as a program that connects to it has it.
+pub type Line = std::fs::File;
+
+pub fn connect(name: &str) -> Result<Line> {
+    std::fs::OpenOptions::new().read(true).write(true).open(address(name))
+}
+
+pub struct Listener {
+    name: String,
+    next: Pipe,
+}
+
+impl Listener {
+    /// Fails when another program listens there already.
+    pub fn bind(name: &str) -> Result<Listener> {
+        Ok(Listener { name: name.into(), next: Pipe::accept(name, true)? })
+    }
+
+    /// Waits for the next program that connects. The one after it can connect before this one is
+    /// served, so nobody finds the pipe missing.
+    pub fn accept(&mut self) -> Pipe {
+        loop {
+            let connected = self.next.wait().is_ok();
+            let after = loop {
+                match Pipe::accept(&self.name, false) {
+                    Ok(pipe) => break pipe,
+                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                }
+            };
+            let pipe = std::mem::replace(&mut self.next, after);
+            if connected {
+                return pipe;
+            }
+        }
+    }
+}
 
 /// One connection to a named pipe of this program. Reading and writing at the same time needs
 /// overlapped I/O: on a plain handle a write waits until the read is over.
@@ -39,8 +91,8 @@ unsafe impl Sync for Pipe {}
 impl Pipe {
     /// Opens the pipe for the next program that connects; wait() waits for it. `first` fails when
     /// the name is taken.
-    pub fn accept(name: &str, first: bool) -> Result<Pipe> {
-        let path = wide(format!(r"\\.\pipe\{name}"));
+    fn accept(name: &str, first: bool) -> Result<Pipe> {
+        let path = wide(address(name));
         let first = if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
         let pipe = unsafe {
             CreateNamedPipeW(
@@ -57,7 +109,7 @@ impl Pipe {
         if pipe == INVALID_HANDLE_VALUE { Err(Error::last_os_error()) } else { Ok(Pipe(pipe)) }
     }
 
-    pub fn wait(&self) -> Result<()> {
+    fn wait(&self) -> Result<()> {
         match self.run(|o| unsafe { ConnectNamedPipe(self.0, o) }) {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(()),
             other => other.map(drop),
@@ -171,6 +223,23 @@ impl Area {
 
 pub fn foreground() -> isize {
     unsafe { GetForegroundWindow() as isize }
+}
+
+/// A program of the console, without a window for it.
+pub fn quiet(command: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW)
+}
+
+/// Starts a program that lives on without this one.
+pub fn detached(program: &Path) -> Command {
+    Command::new(program)
+}
+
+/// Starts it, and does not wait for its end.
+pub fn start(command: &mut Command) -> Result<()> {
+    command.spawn().map(drop)
 }
 
 /// The environment a new terminal would get now. None when Windows does not tell.
@@ -373,6 +442,19 @@ pub fn picture(area: Area) -> Vec<u8> {
 
 // ------------------------------------------------------------------ files
 
+/// What is between the parts of a path.
+pub const SLASH: char = '\\';
+
+/// A path of the page, which has "/" between its parts, as Windows has it.
+pub fn native(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
+/// And the other way round.
+pub fn slashed(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
 /// Whether two paths are the same place. Windows ignores the case, and VS Code writes drives small.
 pub fn same_path(a: &Path, b: &Path) -> bool {
     plain(a) == plain(b)
@@ -383,8 +465,8 @@ pub fn plain(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
-/// The drives that are built in: C:\, D:\ and so on. No disc, stick or share.
-pub fn drives() -> Vec<PathBuf> {
+/// Where a scan for projects begins: the drives that are built in, C:\, D:\ and so on. No disc, stick or share.
+pub fn roots() -> Vec<PathBuf> {
     const FIXED: u32 = 3;
     let there = unsafe { GetLogicalDrives() };
     let all = (0..26u8).filter(|n| there & (1 << n) != 0).map(|n| format!("{}:\\", (b'A' + n) as char));
@@ -404,6 +486,51 @@ pub fn recycle(owner: isize, paths: &[PathBuf]) -> std::result::Result<(), Strin
         SHFileOperationW(&mut job)
     };
     if code == 0 { Ok(()) } else { Err(format!("Windows could not move this to the Recycle Bin (error {code:#x}).")) }
+}
+
+/// Asks for a folder with the dialog of Windows, and gives the keyboard back to the overlay.
+pub fn pick_folder(owner: isize, title: &str, start: Option<PathBuf>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if owner != 0 {
+        dialog = dialog.set_parent(&Owner(owner));
+    }
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    let picked = dialog.pick_folder();
+    if owner != 0 {
+        focus(owner);
+    }
+    picked
+}
+
+struct Owner(isize);
+
+mod handles {
+    use wry::raw_window_handle::*;
+
+    impl HasWindowHandle for super::Owner {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            let window = std::num::NonZeroIsize::new(self.0).ok_or(HandleError::Unavailable)?;
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(window))) })
+        }
+    }
+
+    impl HasDisplayHandle for super::Owner {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Ok(DisplayHandle::windows())
+        }
+    }
+}
+
+/// Tells the user something, and waits until it was read.
+pub fn tell(text: &str, level: Level) {
+    let level = match level {
+        Level::Info => rfd::MessageLevel::Info,
+        Level::Warning => rfd::MessageLevel::Warning,
+        Level::Error => rfd::MessageLevel::Error,
+    };
+    rfd::MessageDialog::new().set_level(level).set_title("enderpearl").set_description(text).show();
 }
 
 pub fn open(target: &Path) {
@@ -485,10 +612,9 @@ mod tests {
         let name = format!("enderpearl-test-{}", std::process::id());
         let server = Pipe::accept(&name, true).unwrap();
         assert!(Pipe::accept(&name, true).is_err(), "the name is taken");
-        let path = format!(r"\\.\pipe\{name}");
         let client = std::thread::spawn(move || {
             use std::io::{Read, Write};
-            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+            let mut file = connect(&name).unwrap();
             let mut got = [0; 5];
             file.read_exact(&mut got).unwrap(); // while the server is already waiting to read
             file.write_all(&got).unwrap();

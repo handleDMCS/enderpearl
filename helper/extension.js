@@ -7,7 +7,7 @@ const vscode = require('vscode');
 const manifest = require('./package.json');
 
 const { window, workspace, commands, Uri } = vscode;
-const PIPE = '\\\\.\\pipe\\' + manifest.enderpearl.pipe;
+const PIPE = manifest.enderpearl.pipe; // a named pipe of Windows, or a socket of Linux
 const START = manifest.enderpearl.start; // the file with what to do in a project that opens, see due()
 const RETRY = 2000; // ms between looks for the app
 const RESTORE = 10_000; // ms in which VS Code can still bring terminals back, see start()
@@ -152,7 +152,8 @@ function clear() {
 function due() {
   try {
     const { folder: wanted, until, ...left } = JSON.parse(readFileSync(START, 'utf8'));
-    const plain = path => path?.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
+    // Windows takes large and small letters for the same, and both slashes.
+    const plain = path => (path?.startsWith('/') ? path.replace(/\/+$/, '') : path?.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase());
     if (Date.now() > until || plain(wanted) !== plain(folder())) return null;
     unlinkSync(START); // so it starts once
     return left;

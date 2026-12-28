@@ -1,9 +1,10 @@
 # enderpearl
 
-Alt+E: jump between VS Code projects, files and tabs. A small Windows program in Rust, with a tray icon
-and one overlay.
+Alt+E: jump between VS Code projects, files and tabs. A small program in Rust for Windows, and for Linux with
+KDE Plasma, with a tray icon and one overlay.
 
-Install or update: `install.cmd`. To start it with Windows, tick "Start when I sign in" in the tray menu.
+Install or update: `install.cmd` on Windows, `./install.sh` on Linux. To start it with the computer, tick "Start when I
+sign in" in the tray menu.
 
 ## Keys
 
@@ -22,7 +23,7 @@ Install or update: `install.cmd`. To start it with Windows, tick "Start when I s
 | Space, Ctrl+click, Shift+click, marquee | Select: blue in the repository, red in the open tabs. Only one of the two has a selection: beginning one ends the other |
 | Enter, Tab with a selection | Blue: open it, Enter leaves and Tab stays. Red: close it. With nothing selected, and in the search, the keys do what they always do |
 | Ctrl+Z | Take back the last selection in this tree. In the open tabs, after that: open again what was closed last |
-| Del | Move the selection to the Recycle Bin, after a question. In the open tabs: close them |
+| Del | Move the selection to the Recycle Bin (on Linux: the Trash), after a question. In the open tabs: close them |
 | middle click, ✕ | Close the tab of this file |
 | Shift+Tab | From the search to the open tabs, to the repository and back |
 
@@ -57,6 +58,9 @@ those that are ticked, all in one list.
 - The tick is for the scan only. For the commits in the preview, and for `git init`, enderpearl takes the first git of the
   list that fits the folder. It never starts WSL for a preview.
 - A project in WSL opens in a window of VS Code's WSL extension, which has to be installed.
+
+On Linux there is one git in the list at first, and what is said about WSL and Windows does not apply. The scan goes through your
+home folder and the disks that are mounted below `/mnt`.
 
 ## Switching projects
 
@@ -99,23 +103,35 @@ back with the reason and with what you filled in. New projects cannot be made in
 
 | What | From where |
 |---|---|
-| Recent projects | `User/globalStorage/state.vscdb` of VS Code |
+| Recent projects | `~/.vscode-shared/sharedStorage/state.vscdb` of VS Code. Older versions: `User/globalStorage/state.vscdb` |
 | Open tabs, live | the helper, through VS Code's API |
 | Open tabs without the helper | `User/workspaceStorage/<id>/state.vscdb`, read only |
 | Open, close, create, delete, terminals | the helper. Without it, files are opened with VS Code's command line, and tabs cannot be closed |
 | What to start after a switch, and whether to close the old tabs | `start.json` beside the settings. The helper of that project takes it away as it loads, within two minutes |
-| Search in files | the `rg.exe` that comes with VS Code |
+| Search in files | the ripgrep that comes with VS Code |
 | Repositories | `.git` folders on the drives, and in WSL for a git that is ticked |
 | Commits in the preview | `git log` |
 | A new project | enderpearl makes the folder, and runs `git init` in it |
 
 The helper (`helper/`) is a VS Code extension of one file without any interface. enderpearl installs it once per
-version. It talks to enderpearl over a named pipe of this computer only. After a change in `helper/`, raise the version in its
+version. It talks to enderpearl over a named pipe of this computer only, on Linux over a socket that only you can open. After a change in `helper/`, raise the version in its
 package.json, or the new helper is not installed.
 If VS Code asks for a reload after an update, reload the window to use the new helper. When it reconnects,
 its live tabs take over from the cached list.
 
-Settings are in `%LOCALAPPDATA%\enderpearl\settings.json`; the key is read at the start.
+Settings are in `%LOCALAPPDATA%\enderpearl\settings.json`, on Linux in `~/.local/share/enderpearl/settings.json`; the key is
+read at the start.
+
+## On Linux
+
+It needs KDE Plasma 6 on Wayland, and the packages `webkit2gtk-4.1` and `gtk-layer-shell`. Under another desktop it does not work:
+Wayland lets no program see which window is in front or take a key for itself, so enderpearl asks KWin for both.
+
+- Alt+E is a shortcut of KDE. System Settings, "Keyboard", "Shortcuts" shows it under enderpearl, and what you set there stays.
+- The overlay is a layer above the windows (wlr-layer-shell), as large as the VS Code window in front. KWin blurs what is behind it.
+- What enderpearl starts is a unit of its own under systemd, so VS Code stays when enderpearl ends.
+- A message that is a window on Windows is a notification.
+- To take it away: `enderpearl --quit`, then delete the files that `install.sh` names.
 
 ## Development
 
@@ -125,10 +141,16 @@ Settings are in `%LOCALAPPDATA%\enderpearl\settings.json`; the key is read at th
     PLAYWRIGHT_CORE=<folder> CHROMIUM=<program> node --test tests/page.test.cjs
     cargo test this_computer -- --ignored --nocapture
 
-The last one scans the drives of Windows and tells how long that takes. No test starts WSL.
+The last one scans this computer and tells how long that takes. No test starts WSL.
+
+On Linux you can see whether the version for Windows still compiles, without Windows. rusqlite needs a C compiler for
+Windows: `x86_64-w64-mingw32-gcc`, or `zig cc -target x86_64-windows-gnu` in `CC_x86_64_pc_windows_gnu`.
+
+    cargo check --tests --target x86_64-pc-windows-gnu
 
 AGENTS.md tells where things are and what to keep to.
 
 To try it beside the installed one, set `ENDERPEARL_HOME`, `ENDERPEARL_USER_DATA_DIR` and
 `ENDERPEARL_EXTENSIONS_DIR` to empty folders: it then uses a VS Code profile of its own.
-Give that copy another `hotkey` in its settings.json.
+Give that copy another `hotkey` in its settings.json. If you start that VS Code by hand, add
+`--shared-data-dir` with the folder `shared` in its profile, or its projects get into the list of the real one.

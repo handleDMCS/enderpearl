@@ -1,12 +1,11 @@
 //! What the page can ask for, and what it is told. Nothing here touches the window or the page
-//! itself: that is main.rs, which these functions reach through `Ui`.
+//! itself: that is src/app, which these functions reach through `Ui`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use notify::RecommendedWatcher;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,19 +15,21 @@ use crate::preview::{self, Preview};
 use crate::search::{Query, Search};
 use crate::settings::{self, Settings};
 use crate::vscode::{Tab, VsCode, folder_args};
-use crate::{helper, project, win, wsl};
+use crate::{helper, project, sys, wsl};
 
 /// How many recent projects there are to pick from. A search finds the older ones too.
 const RECENT: usize = 10;
 
 /// Where the keyboard goes when the overlay closes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Back {
     /// To the window that had it before.
     Before,
     /// To the window of VS Code that enderpearl works with.
     Code,
-    /// Another window takes it by itself.
+    /// To the window that shows this project, which may have yet to open. On Windows it comes by itself.
+    Project(String),
+    /// Another window has it already.
     Nowhere,
 }
 
@@ -41,6 +42,9 @@ pub enum Ui {
     /// Another window has come to the front.
     Front,
     Script(String),
+    /// A dialog opens, and is closed again. The one of Windows opens above the overlay by itself.
+    Dialog(#[cfg_attr(windows, expect(dead_code))] bool),
+    #[cfg(windows)]
     Menu(tray_icon::menu::MenuId),
     Exit,
 }
@@ -62,14 +66,14 @@ struct Session {
     visible: bool,
     revision: u64,
     open: Vec<PathBuf>,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<project::Watching>,
 }
 
 pub struct Core {
     pub home: PathBuf,
     pub code: Option<VsCode>,
     pub settings: Mutex<Settings>,
-    /// The overlay's window, once there is one: it owns the dialogs.
+    /// The overlay's window, once there is one: it owns the dialogs. Only on Windows.
     pub overlay: std::sync::OnceLock<isize>,
     /// A dialog of this program is open, which takes the keyboard from the overlay.
     pub picking: AtomicBool,
@@ -111,7 +115,7 @@ impl Core {
 
     pub fn listen(self: &Arc<Self>) -> std::io::Result<()> {
         let core = self.clone();
-        self.bridge.serve(helper::pipe_name(&self.home), move |news| core.hear(news))
+        self.bridge.serve(&helper::pipe_name(&self.home), move |news| core.hear(news))
     }
 
     fn emit(&self, name: &str, data: &Value) {
@@ -211,10 +215,10 @@ impl Core {
     fn recents(&self, recent: Vec<PathBuf>, limit: usize) -> Value {
         let current = self.session.lock().unwrap().root.clone();
         let open = self.open_folders();
-        let missing = current.filter(|root| !recent.iter().any(|path| win::same_path(path, root)));
+        let missing = current.filter(|root| !recent.iter().any(|path| sys::same_path(path, root)));
         let list = missing.into_iter().chain(recent).take(limit).map(|path| {
             let mut entry = named(&path);
-            entry["open"] = open.iter().any(|other| win::same_path(other, &path)).into();
+            entry["open"] = open.iter().any(|other| sys::same_path(other, &path)).into();
             entry
         });
         list.collect()
@@ -222,7 +226,7 @@ impl Core {
 
     /// The project the overlay is on, for the title of VS Code's window.
     pub fn project_name(&self) -> Option<String> {
-        self.session.lock().unwrap().root.as_deref().map(|root| named(root)["name"].as_str().unwrap_or_default().to_owned())
+        self.session.lock().unwrap().root.as_deref().map(title)
     }
 
     fn hear(self: &Arc<Self>, news: News) {
@@ -232,7 +236,7 @@ impl Core {
             News::State { window, new } => {
                 let mut session = self.session.lock().unwrap();
                 let folder = window.folder();
-                let here = |other: &Path| folder.as_deref().is_some_and(|f| win::same_path(f, other));
+                let here = |other: &Path| folder.as_deref().is_some_and(|f| sys::same_path(f, other));
                 if !session.visible {
                     return;
                 }
@@ -262,7 +266,7 @@ impl Core {
                 if session.window.as_ref().is_some_and(|w| w.id == id) {
                     // A replacement helper can have arrived before this one disconnected.
                     session.window = self.bridge.windows().into_iter().find(|w| match (w.folder(), &session.root) {
-                        (Some(folder), Some(root)) => win::same_path(&folder, root),
+                        (Some(folder), Some(root)) => sys::same_path(&folder, root),
                         (folder, root) => &folder == root,
                     });
                 }
@@ -329,15 +333,15 @@ impl Core {
             std::thread::spawn(move || core.repositories.scan(jobs, || core.emit("projects", &core.projects(""))));
         }
         let recent = self.code.as_ref().map(|code| code.recent(usize::MAX)).unwrap_or_default();
-        let known: std::collections::HashSet<String> = recent.iter().map(|path| win::plain(path)).collect();
+        let known: std::collections::HashSet<String> = recent.iter().map(|path| sys::plain(path)).collect();
         let mut list = self.recents(recent, usize::MAX);
         let open = self.open_folders();
         for path in self.repositories.list(&gits) {
-            if known.contains(&win::plain(&path)) {
+            if known.contains(&sys::plain(&path)) {
                 continue;
             }
             let mut entry = named(&path);
-            entry["open"] = open.iter().any(|other| win::same_path(other, &path)).into();
+            entry["open"] = open.iter().any(|other| sys::same_path(other, &path)).into();
             entry["found"] = true.into();
             list.as_array_mut().unwrap().push(entry);
         }
@@ -357,14 +361,14 @@ impl Core {
     /// it, and it is in no repository.
     fn is_fresh(&self, folder: &Path) -> bool {
         let git = Git::for_folder(&self.settings.lock().unwrap().git, folder).is_some();
-        let known = || self.code.as_ref().is_some_and(|code| code.recent(usize::MAX).iter().any(|path| win::same_path(path, folder)));
+        let known = || self.code.as_ref().is_some_and(|code| code.recent(usize::MAX).iter().any(|path| sys::same_path(path, folder)));
         git && wsl::place(folder).is_none() && !git::is_in_repository(folder) && !known()
     }
 
     /// Of a tab that shows a file of no project the path is a full one.
     fn preview(&self, path: &str, line: Option<usize>) -> Reply {
         let root = self.session.lock().unwrap().root.clone().unwrap_or_default();
-        let file = root.join(path.replace('/', "\\"));
+        let file = root.join(sys::native(path));
         if let Some(distro) = wsl::asleep(&file) {
             return Err(format!("{distro} is not running."));
         }
@@ -399,7 +403,7 @@ impl Core {
         let root = self.root()?;
         let hidden = self.code.as_ref().map(|code| code.excludes(Some(&root), false)).unwrap_or_default();
         let listing = project::list(&root, &project::globs(&hidden))?;
-        let stamp = format!("{}:{}", win::plain(&root), listing.stamp());
+        let stamp = format!("{}:{}", sys::plain(&root), listing.stamp());
         if stamp == known {
             return Ok(json!({ "same": true }));
         }
@@ -423,7 +427,7 @@ impl Core {
             return Err("No project is open.".into());
         }
         // A tab of a file outside the project comes back with its full path.
-        let full = |path: &str| root.join(path.replace('/', "\\"));
+        let full = |path: &str| root.join(sys::native(path));
         if let Some(gone) = files.iter().map(|f| full(&f.path)).find(|path| !path.exists()) {
             return Err(format!("{} is not there any more.", gone.display()));
         }
@@ -451,13 +455,13 @@ impl Core {
             }
             args.push(place);
         }
-        self.launch(args)
+        self.launch(args, root)
     }
 
-    fn launch(&self, args: Vec<std::ffi::OsString>) -> Result<(), String> {
-        win::let_others_focus();
+    fn launch(&self, args: Vec<std::ffi::OsString>, project: &Path) -> Result<(), String> {
+        sys::let_others_focus();
         self.code()?.launch(args)?;
-        (self.ui)(Ui::Leave(Back::Nowhere));
+        (self.ui)(Ui::Leave(Back::Project(title(project))));
         Ok(())
     }
 
@@ -513,7 +517,7 @@ impl Core {
         }
         match &target.window {
             Some(window) => window.ask("remove", json!({ "paths": full })),
-            None => win::recycle(self.overlay.get().copied().unwrap_or(0), &full),
+            None => sys::recycle(self.overlay.get().copied().unwrap_or(0), &full),
         }
     }
 
@@ -539,24 +543,17 @@ impl Core {
         Ok(named(&path))
     }
 
-    /// Asks for a folder with the dialog of Windows. `from`: the one a new project goes in so far.
+    /// Asks for a folder with the dialog of the system. `from`: the one a new project goes in so far.
     fn pick(&self, from: &str) -> Value {
-        self.picking.store(true, Ordering::Relaxed);
         let title = if from.is_empty() { "Open a project folder" } else { "Choose the folder that the new project goes in" };
-        let mut dialog = rfd::FileDialog::new().set_title(title);
-        if let Some(owner) = self.overlay.get() {
-            dialog = dialog.set_parent(&Owner(*owner));
-        }
         let from = Some(PathBuf::from(from)).filter(|from| from.is_absolute() && wsl::asleep(from).is_none());
-        if let Some(start) = from.or_else(|| self.root().ok()?.parent().map(Path::to_owned)) {
-            dialog = dialog.set_directory(start);
-        }
-        let picked = dialog.pick_folder();
+        let start = from.or_else(|| self.root().ok()?.parent().map(Path::to_owned));
+        self.picking.store(true, Ordering::Relaxed);
+        (self.ui)(Ui::Dialog(true));
+        let picked = sys::pick_folder(self.overlay.get().copied().unwrap_or(0), title, start);
         self.picking.store(false, Ordering::Relaxed);
-        if let Some(overlay) = self.overlay.get() {
-            win::focus(*overlay);
-        }
-        let open = |path: &Path| self.bridge.windows().iter().any(|w| w.state().folder.is_some_and(|f| win::same_path(&f, path)));
+        (self.ui)(Ui::Dialog(false));
+        let open = |path: &Path| self.bridge.windows().iter().any(|w| w.state().folder.is_some_and(|f| sys::same_path(&f, path)));
         picked.map_or(Value::Null, |path| {
             let mut entry = named(&path);
             entry["open"] = open(&path).into();
@@ -571,12 +568,12 @@ impl Core {
         }
         let settings = self.settings.lock().unwrap().clone();
         let window = &target.window;
-        let open = self.bridge.windows().into_iter().find(|w| w.folder().is_some_and(|f| win::same_path(&f, path)));
-        win::let_others_focus();
+        let open = self.bridge.windows().into_iter().find(|w| w.folder().is_some_and(|f| sys::same_path(&f, path)));
+        sys::let_others_focus();
         if let Some(other) = open {
             // VS Code goes to the window that has it.
             window.as_ref().unwrap_or(&other).tell("switch", json!({ "path": path, "newWindow": false }))?;
-            (self.ui)(Ui::Leave(Back::Nowhere));
+            (self.ui)(Ui::Leave(Back::Project(title(path))));
             return Ok(());
         }
         if focus_only {
@@ -589,10 +586,10 @@ impl Core {
         helper::leave(&self.home, path, &commands, clear)?;
         let Some(window) = window else {
             let own = if settings.new_window { "--new-window" } else { "--reuse-window" };
-            return self.launch(std::iter::once(own.into()).chain(folder_args(path)).collect());
+            return self.launch(std::iter::once(own.into()).chain(folder_args(path)).collect(), path);
         };
         window.tell("switch", json!({ "path": path, "newWindow": settings.new_window }))?;
-        (self.ui)(Ui::Leave(if settings.new_window { Back::Nowhere } else { Back::Code }));
+        (self.ui)(Ui::Leave(if settings.new_window { Back::Project(title(path)) } else { Back::Code }));
         Ok(())
     }
 
@@ -615,9 +612,7 @@ impl Core {
                 Ok(_) => return,
                 Err(error) => &format!("The helper could not be installed in VS Code: {error}"),
             };
-            eprintln!("{text}");
-            let level = if text.starts_with("The helper is") { rfd::MessageLevel::Info } else { rfd::MessageLevel::Warning };
-            rfd::MessageDialog::new().set_level(level).set_title("enderpearl").set_description(text).show();
+            sys::tell(text, if text.starts_with("The helper is") { sys::Level::Info } else { sys::Level::Warning });
         });
     }
 
@@ -628,7 +623,7 @@ impl Core {
     pub fn open_settings(&self) {
         let file = settings::file(&self.home);
         if file.exists() || self.settings.lock().unwrap().save(&self.home).is_ok() {
-            win::open(&file);
+            sys::open(&file);
         }
     }
 }
@@ -636,29 +631,38 @@ impl Core {
 /// A window can spell its folder in another way than the list does (f:\ and F:\). The page compares
 /// letter by letter, so it gets the one from the list.
 fn as_listed(path: PathBuf, list: &[PathBuf]) -> PathBuf {
-    list.iter().find(|listed| win::same_path(listed, &path)).cloned().unwrap_or(path)
+    list.iter().find(|listed| sys::same_path(listed, &path)).cloned().unwrap_or(path)
 }
 
 /// The folder that a new project will be, as the user has typed where it goes. Not in WSL for now.
 fn newcomer(folder: &str, name: &str) -> Result<PathBuf, String> {
-    let folder = PathBuf::from(folder.trim().replace('/', "\\"));
+    let folder = PathBuf::from(sys::native(folder.trim()));
+    // As a shell has it. Windows does not know it.
+    let folder = match folder.strip_prefix("~") {
+        Ok(rest) if !cfg!(windows) => std::env::home_dir().unwrap_or_default().join(rest),
+        _ => folder,
+    };
     if wsl::place(&folder).is_some() {
         return Err("New projects cannot be made in WSL for now.".into());
     }
     project::room(&folder, name.trim())
 }
 
+/// What VS Code calls a project, also in the title of its window.
+fn title(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
 fn named(path: &Path) -> Value {
-    let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-    json!({ "path": path, "name": name })
+    json!({ "path": path, "name": title(path) })
 }
 
 /// A tab with its place in the project, when it shows a file of it.
 fn describe(tab: &Tab, root: Option<&Path>) -> Value {
     let relative = tab.file.as_deref().zip(root).and_then(|(file, root)| {
-        let (text, start) = (file.to_string_lossy(), win::plain(root) + "\\");
-        let inside = win::plain(file).starts_with(&start) && text.is_char_boundary(start.len());
-        inside.then(|| text[start.len()..].replace('\\', "/"))
+        let (text, start) = (file.to_string_lossy(), format!("{}{}", sys::plain(root), sys::SLASH));
+        let inside = sys::plain(file).starts_with(&start) && text.is_char_boundary(start.len());
+        inside.then(|| sys::slashed(&text[start.len()..]))
     });
     json!({
         "id": tab.id, "label": tab.label, "file": tab.file, "active": tab.active, "dirty": tab.dirty,
@@ -671,25 +675,6 @@ fn about(project: &Path) -> Value {
     match wsl::asleep(project) {
         Some(distro) => json!({ "asleep": distro }),
         None => json!({ "readme": preview::readme(project) }),
-    }
-}
-
-struct Owner(isize);
-
-mod handles {
-    use wry::raw_window_handle::*;
-
-    impl HasWindowHandle for super::Owner {
-        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-            let window = std::num::NonZeroIsize::new(self.0).ok_or(HandleError::Unavailable)?;
-            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(window))) })
-        }
-    }
-
-    impl HasDisplayHandle for super::Owner {
-        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-            Ok(DisplayHandle::windows())
-        }
     }
 }
 
@@ -713,10 +698,9 @@ mod tests {
         core.listen().unwrap();
         core.session.lock().unwrap().visible = true;
         let connect = || {
-            let pipe = format!(r"\\.\pipe\{}", helper::pipe_name(&home));
-            std::fs::OpenOptions::new().read(true).write(true).open(pipe).unwrap()
+            sys::connect(&helper::pipe_name(&home)).unwrap()
         };
-        let report = |pipe: &mut std::fs::File, folder: &Path, id: &str| {
+        let report = |pipe: &mut sys::Line, folder: &Path, id: &str| {
             writeln!(pipe, "{}", json!({ "state": { "folder": folder, "tabs": [{ "id": id }] } })).unwrap();
         };
         let next = || {
@@ -756,27 +740,32 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    /// With the git of Windows, where there is one.
+    /// With the git of this computer, where there is one.
     #[test]
     fn a_new_project_is_made_with_what_was_ticked_or_not_at_all() {
         let home = std::env::temp_dir().join(format!("enderpearl-make-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let core = Core::new(home.clone(), Settings::default(), |_| {});
         let ask = |name: &str, args: Value| core.handle(name, args, None);
-        let folder = home.to_str().unwrap().replace('\\', "/");
+        let folder = sys::slashed(home.to_str().unwrap());
         let room = |name: &str| ask("room", json!({ "folder": folder, "name": name })).unwrap();
         assert_eq!(room(" pawn "), json!({ "path": home.join("pawn"), "git": "free" }));
         assert!(room("a|b")["problem"].is_string());
-        let in_wsl = json!({ "folder": "//wsl.localhost/no-such-distro/home", "name": "a" });
-        assert!(ask("room", in_wsl.clone()).unwrap()["problem"].as_str().unwrap().contains("WSL"));
-        assert!(ask("make", in_wsl).unwrap_err().contains("WSL"));
+        if cfg!(windows) {
+            let in_wsl = json!({ "folder": "//wsl.localhost/no-such-distro/home", "name": "a" });
+            assert!(ask("room", in_wsl.clone()).unwrap()["problem"].as_str().unwrap().contains("WSL"));
+            assert!(ask("make", in_wsl).unwrap_err().contains("WSL"));
+        } else {
+            let at_home = std::env::home_dir().unwrap().join("no such project");
+            assert_eq!(ask("room", json!({ "folder": "~/", "name": "no such project" })).unwrap()["path"], json!(at_home));
+        }
         let plain = ask("make", json!({ "folder": folder, "name": "plain" })).unwrap();
         assert_eq!(plain, json!({ "path": home.join("plain"), "name": "plain" }));
         assert_eq!(std::fs::read_dir(home.join("plain")).unwrap().count(), 0);
         assert!(room("plain")["problem"].as_str().unwrap().ends_with("is there already."));
         if Git::new("git").unwrap().run(&home, &["--version"]).is_ok() {
             ask("make", json!({ "folder": folder, "name": "pawn", "readme": true, "init": true })).unwrap();
-            assert!(home.join(r"pawn\.git").is_dir() && home.join(r"pawn\README.md").is_file());
+            assert!(home.join("pawn/.git").is_dir() && home.join("pawn/README.md").is_file());
             let inner = ask("room", json!({ "folder": home.join("pawn"), "name": "part" })).unwrap();
             assert_eq!(inner["git"], "inside");
         }
@@ -791,20 +780,30 @@ mod tests {
 
     #[test]
     fn the_open_project_is_found_in_the_list() {
-        let list = [r"F:\Beacon", r"F:\Dự án"].map(PathBuf::from);
-        assert_eq!(as_listed(r"f:\beacon".into(), &list), list[0]);
-        assert_eq!(as_listed(r"f:\dự án".into(), &list), list[1]);
+        let list = [r"F:\Beacon", r"F:\Dự án", "/home/me/Beacon"].map(PathBuf::from);
+        if cfg!(windows) {
+            assert_eq!(as_listed(r"f:\beacon".into(), &list), list[0]);
+            assert_eq!(as_listed(r"f:\dự án".into(), &list), list[1]);
+        } else {
+            assert_eq!(as_listed("/home/me/Beacon/".into(), &list), list[2]);
+            assert_eq!(as_listed("/home/me/beacon".into(), &list), PathBuf::from("/home/me/beacon"));
+        }
         assert_eq!(as_listed(r"f:\new".into(), &list), PathBuf::from(r"f:\new"));
     }
 
     #[test]
     fn a_tab_knows_its_place_in_the_project() {
+        let (root, inside, beside) = if cfg!(windows) {
+            (r"F:\Dự án", r"f:\Dự án\Src\Tệp.rs", r"f:\Dự án khác\x.rs")
+        } else {
+            ("/home/me/Dự án", "/home/me/Dự án/Src/Tệp.rs", "/home/me/Dự án khác/x.rs")
+        };
         let place = |file: &str| {
             let tab = Tab { file: Some(file.into()), ..Tab::default() };
-            describe(&tab, Some(Path::new(r"F:\Dự án")))["path"].as_str().map(str::to_owned)
+            describe(&tab, Some(Path::new(root)))["path"].as_str().map(str::to_owned)
         };
-        assert_eq!(place(r"f:\Dự án\Src\Tệp.rs").as_deref(), Some("Src/Tệp.rs"));
-        assert_eq!(place(r"f:\Dự án khác\x.rs"), None);
+        assert_eq!(place(inside).as_deref(), Some("Src/Tệp.rs"));
+        assert_eq!(place(beside), None);
         assert_eq!(describe(&Tab::default(), None)["inside"], false);
     }
 }

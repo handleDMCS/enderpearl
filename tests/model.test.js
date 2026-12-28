@@ -49,6 +49,21 @@ test('a new project is named by the search, beside the others or by its full pat
   for (const bad of ['', '  ', 'a/b', 'D:', 'D:\\', 'a*', 'end.', '..', 'x:y']) assert.equal(proposed(bad, 'F:\\'), null, bad);
 });
 
+test('on Linux a path begins with a slash or the folder of the user', () => {
+  const { join, parent, pathKey, proposed, projects } = model;
+  assert.deepEqual(['/home/me/a', '/home/me/a/', '/home', '/', '~/a/b', '~/a', '~'].map(parent), ['/home/me', '/home/me', '/', '/', '~/a', '~', '~']);
+  assert.deepEqual([join('/home/me/', 'a/b'), join('/', 'a'), join('~', 'a'), join('F:\\', 'a/b'), join('F:\\x', 'a')], ['/home/me/a/b', '/a', '~/a', 'F:\\a\\b', 'F:\\x\\a']);
+  assert.equal(pathKey('/home/me/A/'), '/home/me/A');
+  assert.equal(pathKey('f:/A/'), 'f:\\a');
+  assert.deepEqual(proposed(' my app ', '/home/me/dev'), { folder: '/home/me/dev', name: 'my app' });
+  assert.deepEqual(proposed('/srv//new/app/', '/home/me'), { folder: '/srv/new', name: 'app' });
+  assert.deepEqual(proposed('~/app', '/home/me/dev'), { folder: '~', name: 'app' });
+  assert.deepEqual(proposed('/app', '/home/me/dev'), { folder: '/', name: 'app' });
+  for (const bad of ['/', '~/', '/a/b*', 'a/b']) assert.equal(proposed(bad, '/home/me'), null, bad);
+  const list = ['/home/me/dev/berth', '/srv/dev/x'].map(path => ({ path, name: path.split('/').at(-1) }));
+  assert.deepEqual(projects(list, 'me/dev').map(({ project }) => project.name), ['berth']);
+});
+
 test('deleting: a whole folder goes as one, but not once a file is taken out of it', () => {
   const selection = new model.Selection();
   selection.add(['src/', 'src/lib/', 'src/app.js', 'src/lib/util.js']);
